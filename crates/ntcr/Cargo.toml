@@ -1,0 +1,30 @@
+[package]
+name = "ntcr"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "ntcr"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ntcr"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+clap.workspace = true
+ntcr-engine = { path = "../ntcr-engine" }
+ntcr-format = { path = "../ntcr-format" }
+ntcr-guard = { path = "../ntcr-guard" }
+ntcr-ipc = { path = "../ntcr-ipc" }
+ntcr-sys = { path = "../ntcr-sys" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+windows.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+walkdir.workspace = true

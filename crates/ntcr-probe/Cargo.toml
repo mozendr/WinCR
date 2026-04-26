@@ -1,0 +1,14 @@
+[package]
+name = "ntcr-probe"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "ntcr_probe"
+crate-type = ["cdylib"]
+
+[dependencies]
+bincode.workspace = true
+ntcr-ipc = { path = "../ntcr-ipc" }
+ntcr-sys = { path = "../ntcr-sys" }
+windows.workspace = true

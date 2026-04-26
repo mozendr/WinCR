@@ -1,0 +1,512 @@
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use ntcr::showcase::{format_showcase_table, run_showcase, ShowcaseSelection};
+use ntcr_engine::capture::{checkpoint_process, checkpoint_tree, predump_process};
+use ntcr_engine::restore::{
+    fork_branches_from_image, restore_from_image, restore_tree_full, BranchSpec, RestoreOptions,
+};
+use ntcr_engine::tcp_proxy::run_tcp_stream_proxy_blocking;
+use ntcr_engine::{launch_instrumented, locate_runtime_dll, write_receipt_atomic};
+use ntcr_format::{hex_digest, load_and_verify};
+use ntcr_guard::{
+    list_incidents, replay_incident, run_guarded_branch_matrix, run_guarded_session,
+    BranchWorldSpec, GuardRunConfig,
+};
+use ntcr_ipc::GuardPolicy;
+use std::fs;
+use std::path::PathBuf;
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+
+#[derive(Parser)]
+#[command(
+    name = "ntcr",
+    version,
+    about = "Windows NT userspace checkpoint/restore, hardware-COW fork, and transactional agent guard"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    Launch {
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long = "env")]
+        envs: Vec<String>,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long)]
+        receipt: Option<PathBuf>,
+        #[arg(required = true, last = true)]
+        argv: Vec<String>,
+    },
+    Ckpt {
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        parent: Option<PathBuf>,
+        #[arg(long)]
+        receipt: Option<PathBuf>,
+    },
+    Predump {
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 3)]
+        rounds: usize,
+        #[arg(long, default_value_t = 120)]
+        interval_ms: u64,
+        #[arg(long)]
+        receipt: Option<PathBuf>,
+    },
+    CkptTree {
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long)]
+        receipt: Option<PathBuf>,
+    },
+    Inspect {
+        image: PathBuf,
+        #[arg(long)]
+        verify_payloads: bool,
+    },
+    Restore {
+        image: PathBuf,
+        #[arg(long, default_value = "main")]
+        branch_id: String,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        overlay: Option<PathBuf>,
+        #[arg(long)]
+        stdout_log: Option<PathBuf>,
+        #[arg(long)]
+        strict_fidelity: bool,
+        #[arg(long)]
+        virtualize_pid: bool,
+        #[arg(long)]
+        tcp_proxy_pipe: Option<String>,
+        #[arg(long)]
+        restore_console: bool,
+        #[arg(long)]
+        wait_ms: Option<u32>,
+        #[arg(long)]
+        receipt: Option<PathBuf>,
+    },
+    RestoreTree {
+        tree_dir: PathBuf,
+        #[arg(long)]
+        strict_fidelity: bool,
+        #[arg(long)]
+        virtualize_pid: bool,
+        #[arg(long)]
+        receipt: Option<PathBuf>,
+    },
+    Proxy {
+        #[arg(long)]
+        listen: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        ctl_pipe: String,
+    },
+    Fork {
+        image: PathBuf,
+        #[arg(long, default_value_t = 2)]
+        branches: usize,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long)]
+        wait_ms: Option<u32>,
+        #[arg(long)]
+        receipt: Option<PathBuf>,
+    },
+    Guard {
+        #[command(subcommand)]
+        sub: GuardCommands,
+    },
+    Showcase {
+        #[arg(long, default_value = "all")]
+        case: String,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        receipt: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum GuardCommands {
+    Run {
+        #[arg(long)]
+        policy: PathBuf,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        cow_overlay: bool,
+        #[arg(long, default_value = "sessions")]
+        sessions_dir: PathBuf,
+        #[arg(long, default_value = "incidents_archive")]
+        archive_dir: PathBuf,
+        #[arg(long, default_value_t = 60_000)]
+        timeout_ms: u64,
+        #[arg(long)]
+        receipt: Option<PathBuf>,
+        #[arg(required = true, last = true)]
+        argv: Vec<String>,
+    },
+    Branch {
+        #[arg(long)]
+        ckpt: PathBuf,
+        #[arg(long)]
+        worlds: PathBuf,
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        commit_winner: bool,
+        #[arg(long, default_value = "sessions")]
+        sessions_dir: PathBuf,
+        #[arg(long, default_value = "incidents_archive")]
+        archive_dir: PathBuf,
+        #[arg(long, default_value_t = 60_000)]
+        timeout_ms: u64,
+        #[arg(long)]
+        receipt: Option<PathBuf>,
+    },
+    Incidents {
+        #[arg(long, default_value = "incidents_archive")]
+        archive_dir: PathBuf,
+    },
+    Replay {
+        #[arg(long)]
+        incident: PathBuf,
+        #[arg(long)]
+        inject_lesson: bool,
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        #[arg(long, default_value_t = 30_000)]
+        timeout_ms: u64,
+        #[arg(long)]
+        receipt: Option<PathBuf>,
+    },
+}
+
+fn parse_kv_pairs(raw: &[String]) -> Vec<(String, String)> {
+    raw.iter()
+        .filter_map(|s| s.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+        .collect()
+}
+
+fn emit_output<T: serde::Serialize>(val: &T, receipt_path: Option<&PathBuf>) -> Result<()> {
+    if let Some(p) = receipt_path {
+        write_receipt_atomic(p, val)?;
+    }
+    println!("{}", serde_json::to_string_pretty(val)?);
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Launch {
+            cwd,
+            envs,
+            wait,
+            receipt,
+            argv,
+        } => {
+            let dll = locate_runtime_dll()?;
+            let exe = PathBuf::from(&argv[0]);
+            let extra_env = parse_kv_pairs(&envs);
+            let (rec, h_proc) = launch_instrumented(
+                &exe,
+                &argv[1..],
+                cwd.as_deref(),
+                &extra_env,
+                &dll,
+                None,
+                None,
+            )?;
+            let mut exit_code = None;
+            if wait {
+                unsafe {
+                    let _ = WaitForSingleObject(h_proc, INFINITE);
+                    let mut code = 0u32;
+                    if GetExitCodeProcess(h_proc, &mut code).is_ok() {
+                        exit_code = Some(code);
+                    }
+                }
+            }
+            unsafe {
+                let _ = CloseHandle(h_proc);
+            }
+            let out = serde_json::json!({
+                "launch": rec,
+                "exit_code": exit_code,
+            });
+            emit_output(&out, receipt.as_ref())?;
+        }
+        Commands::Ckpt {
+            pid,
+            out,
+            parent,
+            receipt,
+        } => {
+            let rec = checkpoint_process(pid, &out, parent.as_deref())?;
+            emit_output(&rec, receipt.as_ref())?;
+        }
+        Commands::Predump {
+            pid,
+            out_dir,
+            rounds,
+            interval_ms,
+            receipt,
+        } => {
+            let rec = predump_process(pid, &out_dir, rounds, interval_ms)?;
+            emit_output(&rec, receipt.as_ref())?;
+        }
+        Commands::CkptTree {
+            pid,
+            out_dir,
+            receipt,
+        } => {
+            let recs = checkpoint_tree(pid, &out_dir)?;
+            emit_output(&recs, receipt.as_ref())?;
+        }
+        Commands::Inspect {
+            image,
+            verify_payloads,
+        } => {
+            let verified = load_and_verify(&image, verify_payloads)?;
+            let summary = serde_json::json!({
+                "image_id": hex_digest(&verified.header.image_id),
+                "version": verified.header.version,
+                "flags": verified.header.flags,
+                "file_size": verified.file_size,
+                "toc_sections": verified.toc.len(),
+                "manifest": {
+                    "os_version": verified.metadata.manifest.os_version,
+                    "arch": verified.metadata.manifest.arch,
+                    "exe_path": verified.metadata.manifest.exe_path,
+                    "command_line": verified.metadata.manifest.command_line,
+                    "original_pid": verified.metadata.manifest.original_pid,
+                    "runtime_instrumented": verified.metadata.manifest.runtime_instrumented,
+                    "write_watch_epoch": verified.metadata.manifest.write_watch_epoch,
+                },
+                "counts": {
+                    "modules": verified.metadata.modules.len(),
+                    "threads": verified.metadata.threads.len(),
+                    "handles": verified.metadata.handles.len(),
+                    "cow_extents": verified.metadata.cow_extents.len(),
+                    "private_allocations": verified.metadata.private_allocations.len(),
+                    "dirty_pages": verified.metadata.dirty_pages.len(),
+                    "unmapped_extents": verified.metadata.unmapped_extents.len(),
+                    "pending_wsa_recv": verified.metadata.pending_wsa_recv.len(),
+                    "shared_sections": verified.metadata.shared_sections.len(),
+                    "shared_section_views": verified.metadata.shared_section_views.len(),
+                    "has_console_state": verified.metadata.console_state.is_some(),
+                },
+                "incremental_parent": verified.metadata.incremental_parent,
+                "handles": verified.metadata.handles,
+            });
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+        }
+        Commands::Restore {
+            image,
+            branch_id,
+            workspace,
+            overlay,
+            stdout_log,
+            strict_fidelity,
+            virtualize_pid,
+            tcp_proxy_pipe,
+            restore_console,
+            wait_ms,
+            receipt,
+        } => {
+            let dll = locate_runtime_dll()?;
+            let (rec, h_proc) = restore_from_image(&RestoreOptions {
+                image_path: image,
+                runtime_dll: dll,
+                branch_id,
+                extra_env: Vec::new(),
+                workspace_root: workspace,
+                overlay_root: overlay,
+                replay_orig_workspace: None,
+                stdout_log: stdout_log.clone(),
+                stderr_log: stdout_log,
+                pre_resume_job: None,
+                strict_fidelity,
+                virtualize_pid,
+                tcp_proxy_pipe,
+                restore_console,
+            })?;
+            let mut exit_code = None;
+            if let Some(ms) = wait_ms {
+                unsafe {
+                    let _ = WaitForSingleObject(h_proc, ms);
+                    let mut code = 0u32;
+                    if GetExitCodeProcess(h_proc, &mut code).is_ok() {
+                        exit_code = Some(code);
+                    }
+                }
+            }
+            unsafe {
+                let _ = CloseHandle(h_proc);
+            }
+            let out = serde_json::json!({
+                "restore": rec,
+                "exit_code": exit_code,
+            });
+            emit_output(&out, receipt.as_ref())?;
+        }
+        Commands::RestoreTree {
+            tree_dir,
+            strict_fidelity,
+            virtualize_pid,
+            receipt,
+        } => {
+            let dll = locate_runtime_dll()?;
+            let recs = restore_tree_full(&tree_dir, &dll, virtualize_pid, strict_fidelity)?;
+            emit_output(&recs, receipt.as_ref())?;
+        }
+        Commands::Proxy {
+            listen,
+            target,
+            ctl_pipe,
+        } => {
+            run_tcp_stream_proxy_blocking(&listen, &target, &ctl_pipe)?;
+        }
+        Commands::Fork {
+            image,
+            branches,
+            workspace,
+            out_dir,
+            wait_ms,
+            receipt,
+        } => {
+            let dll = locate_runtime_dll()?;
+            fs::create_dir_all(&out_dir)?;
+            let mut specs = Vec::with_capacity(branches);
+            for idx in 0..branches {
+                let bid = format!("branch-{idx:02}");
+                let bdir = out_dir.join(&bid);
+                fs::create_dir_all(&bdir)?;
+                specs.push(BranchSpec {
+                    branch_id: bid.clone(),
+                    extra_env: vec![("NTCR_FORK_INDEX".into(), idx.to_string())],
+                    overlay_dir: Some(bdir.join("overlay")),
+                    stdout_log: Some(bdir.join("stdout.log")),
+                });
+            }
+            let matrix =
+                fork_branches_from_image(&image, &dll, workspace.as_deref(), &specs, wait_ms)?;
+            emit_output(&matrix, receipt.as_ref())?;
+        }
+        Commands::Guard { sub } => match sub {
+            GuardCommands::Run {
+                policy,
+                workspace,
+                cow_overlay,
+                sessions_dir,
+                archive_dir,
+                timeout_ms,
+                receipt,
+                argv,
+            } => {
+                let dll = locate_runtime_dll()?;
+                let pol: GuardPolicy = serde_json::from_slice(
+                    &fs::read(&policy).with_context(|| format!("reading {}", policy.display()))?,
+                )?;
+                let exe = PathBuf::from(&argv[0]);
+                let rec = run_guarded_session(GuardRunConfig {
+                    exe_path: exe,
+                    args: argv[1..].to_vec(),
+                    working_dir: workspace.clone(),
+                    workspace_root: workspace,
+                    use_cow_overlay: cow_overlay,
+                    policy: pol,
+                    sessions_root: sessions_dir,
+                    archive_root: archive_dir,
+                    branch_id: "primary".into(),
+                    extra_env: Vec::new(),
+                    runtime_dll: dll,
+                    timeout_ms,
+                })?;
+                emit_output(&rec, receipt.as_ref())?;
+            }
+            GuardCommands::Branch {
+                ckpt,
+                worlds,
+                workspace,
+                commit_winner,
+                sessions_dir,
+                archive_dir,
+                timeout_ms,
+                receipt,
+            } => {
+                let dll = locate_runtime_dll()?;
+                let world_specs: Vec<BranchWorldSpec> = serde_json::from_slice(
+                    &fs::read(&worlds).with_context(|| format!("reading {}", worlds.display()))?,
+                )?;
+                let rec = run_guarded_branch_matrix(
+                    &ckpt,
+                    &workspace,
+                    world_specs,
+                    &sessions_dir,
+                    &archive_dir,
+                    &dll,
+                    commit_winner,
+                    timeout_ms,
+                )?;
+                emit_output(&rec, receipt.as_ref())?;
+            }
+            GuardCommands::Incidents { archive_dir } => {
+                let items = list_incidents(&archive_dir)?;
+                println!("{}", serde_json::to_string_pretty(&items)?);
+            }
+            GuardCommands::Replay {
+                incident,
+                inject_lesson,
+                policy,
+                timeout_ms,
+                receipt,
+            } => {
+                let dll = locate_runtime_dll()?;
+                let override_pol = match policy {
+                    Some(p) => Some(serde_json::from_slice::<GuardPolicy>(&fs::read(p)?)?),
+                    None => None,
+                };
+                let rec = replay_incident(&incident, override_pol, inject_lesson, &dll, timeout_ms)?;
+                emit_output(&rec, receipt.as_ref())?;
+            }
+        },
+        Commands::Showcase {
+            case,
+            json,
+            receipt,
+        } => {
+            let sel = ShowcaseSelection::parse(&case)?;
+            let rep = run_showcase(sel)?;
+            if let Some(p) = receipt.as_ref() {
+                write_receipt_atomic(p, &rep)?;
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!("{}", format_showcase_table(&rep));
+            }
+        }
+    }
+    Ok(())
+}

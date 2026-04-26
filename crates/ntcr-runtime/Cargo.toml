@@ -1,0 +1,21 @@
+[package]
+name = "ntcr-runtime"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "ntcr_runtime"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow.workspace = true
+bincode.workspace = true
+blake3.workspace = true
+minhook.workspace = true
+ntcr-format = { path = "../ntcr-format" }
+ntcr-ipc = { path = "../ntcr-ipc" }
+ntcr-sys = { path = "../ntcr-sys" }
+serde.workspace = true
+serde_json.workspace = true
+windows.workspace = true
+windows-sys.workspace = true

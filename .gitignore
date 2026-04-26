@@ -1,0 +1,8 @@
+/target
+*.ntcr
+*.pdb
+*.log
+/sessions
+/incidents
+__pycache__/
+*.pyc
