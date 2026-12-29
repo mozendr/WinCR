@@ -1,0 +1,20 @@
+[package]
+name = "exp-socket-handoff"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "exp-tcp-worker"
+path = "src/bin/exp_tcp_worker.rs"
+
+[[bin]]
+name = "exp-socket-escrow"
+path = "src/bin/exp_socket_escrow.rs"
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+exp-common = { path = "../exp-common" }
+serde.workspace = true
+serde_json.workspace = true
+windows.workspace = true

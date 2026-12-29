@@ -1,0 +1,17 @@
+[package]
+name = "exp-gui-cr"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+exp-common = { path = "../exp-common" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+windows.workspace = true
+
+[[bin]]
+name = "exp-gui-worker"
+path = "src/bin/exp_gui_worker.rs"

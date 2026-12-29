@@ -1,0 +1,29 @@
+[package]
+name = "wincr-exp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+clap.workspace = true
+exp-common = { path = "../exp-common" }
+exp-cuda-cr = { path = "../exp-cuda-cr" }
+exp-gui-cr = { path = "../exp-gui-cr" }
+exp-postcopy = { path = "../exp-postcopy" }
+exp-reloc-cr = { path = "../exp-reloc-cr" }
+exp-rewind = { path = "../exp-rewind" }
+exp-socket-handoff = { path = "../exp-socket-handoff" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+walkdir.workspace = true
+windows.workspace = true
+
+[[bin]]
+name = "wincr-exp"
+path = "src/main.rs"
+
+[[bin]]
+name = "exp-synth-gpu-tcp-worker"
+path = "src/bin/exp_synth_gpu_tcp_worker.rs"

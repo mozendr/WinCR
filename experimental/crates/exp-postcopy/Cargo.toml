@@ -1,0 +1,16 @@
+[package]
+name = "exp-postcopy"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "exp-postcopy-worker"
+path = "src/bin/exp_postcopy_worker.rs"
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+exp-common = { path = "../exp-common" }
+serde.workspace = true
+serde_json.workspace = true
+windows.workspace = true
