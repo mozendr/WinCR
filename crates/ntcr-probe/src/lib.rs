@@ -536,6 +536,7 @@ unsafe fn inspect_live_sockets(candidates: &[u64]) -> Vec<LedgerWinsockSocket> {
             is_accepted_peer: false,
             non_blocking: false,
             unread_recv_bytes,
+            escrow_id: [0u8; 16],
         });
     }
     out

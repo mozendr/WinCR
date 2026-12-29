@@ -353,6 +353,8 @@ fn build_snapshot(drain_iocp: bool, epoch_override: Option<u64>) -> RuntimeState
     if cb != 0 && cb != ca {
         control_pipe_handles.push(cb);
     }
+    let (gpu_staged_file, gpu_staged_payload_file, gpu_unsupported_reason) =
+        crate::cuda::current_gpu_snapshot_fields();
     RuntimeStateSnapshot {
         pid,
         control_tid: CONTROL_TID.load(Ordering::Acquire),
@@ -384,6 +386,9 @@ fn build_snapshot(drain_iocp: bool, epoch_override: Option<u64>) -> RuntimeState
         virtual_tid_map: snapshot_virtual_tids(),
         write_watch_epoch: epoch_override
             .unwrap_or_else(|| WRITE_WATCH_EPOCH.load(Ordering::Acquire)),
+        gpu_staged_file,
+        gpu_staged_payload_file,
+        gpu_unsupported_reason,
     }
 }
 
@@ -481,7 +486,11 @@ unsafe fn handle_one_client(pipe: HANDLE) {
             let _ = discover_local_crt_layouts();
             ControlResponse::State(build_snapshot(false, None))
         }
-        Ok(ControlRequest::PrepareCheckpoint { quiesce_workers }) => {
+        Ok(ControlRequest::PrepareCheckpoint {
+            quiesce_workers,
+            parent_gpu_hints,
+            parent_gpu_hints_file,
+        }) => {
             if CHECKPOINT_PREPARED
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
@@ -504,12 +513,28 @@ unsafe fn handle_one_client(pipe: HANDLE) {
                         Sleep(1);
                     }
                 }
-                lock_all_arenas_for_checkpoint();
-                ControlResponse::Prepared(build_snapshot(true, Some(prev_epoch)))
+                match crate::cuda::quiesce_and_stage_gpu_snapshot(
+                    &parent_gpu_hints,
+                    parent_gpu_hints_file.as_deref(),
+                ) {
+                    Ok(_) => {
+                        lock_all_arenas_for_checkpoint();
+                        ControlResponse::Prepared(build_snapshot(true, Some(prev_epoch)))
+                    }
+                    Err(gpu_err) => {
+                        WRITE_WATCH_EPOCH.store(prev_epoch, Ordering::Release);
+                        crate::cuda::resume_after_checkpoint();
+                        set_quiesce(false);
+                        CHECKPOINT_PREPARED.store(false, Ordering::Release);
+                        owned_prepare = false;
+                        ControlResponse::Error(gpu_err)
+                    }
+                }
             }
         }
         Ok(ControlRequest::ResumeExecution) => {
             unlock_all_arenas_after_checkpoint();
+            crate::cuda::resume_after_checkpoint();
             set_quiesce(false);
             CHECKPOINT_PREPARED.store(false, Ordering::Release);
             ControlResponse::Resumed
@@ -532,6 +557,7 @@ unsafe fn handle_one_client(pipe: HANDLE) {
     }
     if owned_prepare && !delivered {
         unlock_all_arenas_after_checkpoint();
+        crate::cuda::resume_after_checkpoint();
         set_quiesce(false);
         CHECKPOINT_PREPARED.store(false, Ordering::Release);
     }

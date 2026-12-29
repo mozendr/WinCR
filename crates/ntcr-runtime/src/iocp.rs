@@ -5,9 +5,10 @@ use crate::arena::{
 use crate::ledger::{check_quiesce_barrier, is_ledger_active, KernelWaitCounter};
 use ntcr_format::in_runtime_private;
 use ntcr_ipc::{
-    LedgerIocpAssociation, LedgerIocpPort, LedgerMappedSectionView, LedgerNamedPipe,
-    LedgerPendingAcceptEx, LedgerPendingWsaRecv, LedgerQueuedPacket, LedgerWaitPacket,
-    LedgerWinsockSocket,
+    decode_frame, encode_frame, normalize_escrow_pipe_name, EscrowControlReq, EscrowControlResp,
+    EscrowedSocketMeta, LedgerIocpAssociation, LedgerIocpPort, LedgerMappedSectionView,
+    LedgerNamedPipe, LedgerPendingAcceptEx, LedgerPendingWsaRecv, LedgerQueuedPacket,
+    LedgerWaitPacket, LedgerWinsockSocket, ENV_TCP_ESCROW_PIPE,
 };
 use ntcr_sys::{
     nt_ok, FileIoCompletionInformation, FileModeInformation, IoCompletionBasicInformation,
@@ -22,10 +23,15 @@ use std::sync::atomic::{
 };
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::HANDLE;
+use std::os::windows::ffi::OsStrExt;
+use windows::core::{s, w, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
 use windows::Win32::Networking::WinSock::{WSAGetLastError, WSASetLastError, SOCKADDR};
-use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, GetFileType, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_TYPE_PIPE, OPEN_EXISTING,
+};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_MAPPED};
 use windows::Win32::System::Pipes::{GetNamedPipeInfo, PeekNamedPipe};
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
@@ -312,6 +318,131 @@ static TIMER_PERIODS: Mutex<Option<HashMap<u64, i32>>> = Mutex::new(None);
 static TIMER_MANUAL_RESET: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
 static SOCKET_RECV_PREFETCH: Mutex<Option<HashMap<u64, VecDeque<u8>>>> = Mutex::new(None);
 static HAS_PREFETCH_BYTES: AtomicBool = AtomicBool::new(false);
+static ESCROWED_SOCKET_HANDLES: Mutex<Option<HashMap<u64, ([u8; 16], Vec<u8>, Vec<u8>)>>> =
+    Mutex::new(None);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WsaGuidRaw {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WsaProtocolChainRaw {
+    pub chain_len: i32,
+    pub chain_entries: [u32; 7],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WsaProtocolInfoWRaw {
+    pub service_flags1: u32,
+    pub service_flags2: u32,
+    pub service_flags3: u32,
+    pub service_flags4: u32,
+    pub provider_flags: u32,
+    pub provider_id: WsaGuidRaw,
+    pub catalog_entry_id: u32,
+    pub protocol_chain: WsaProtocolChainRaw,
+    pub version: i32,
+    pub address_family: i32,
+    pub max_sock_addr: i32,
+    pub min_sock_addr: i32,
+    pub socket_type: i32,
+    pub protocol: i32,
+    pub protocol_max_offset: i32,
+    pub network_byte_order: i32,
+    pub security_scheme: i32,
+    pub message_size: u32,
+    pub provider_reserved: u32,
+    pub protocol_name: [u16; 256],
+}
+
+const _: () = assert!(std::mem::size_of::<WsaProtocolInfoWRaw>() == 628);
+
+type WsaDuplicateSocketWFn =
+    unsafe extern "system" fn(usize, u32, *mut WsaProtocolInfoWRaw) -> i32;
+
+unsafe fn send_escrow_pipe_rpc(
+    pipe_raw: &str,
+    req: &EscrowControlReq,
+) -> Option<EscrowControlResp> {
+    let pipe_name = normalize_escrow_pipe_name(pipe_raw);
+    let wide: Vec<u16> = std::ffi::OsStr::new(&pipe_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let frame = encode_frame(req).ok()?;
+    let mut h_pipe = None;
+    for _ in 0..25 {
+        if let Ok(h) = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            (GENERIC_READ | GENERIC_WRITE).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        ) {
+            if !h.is_invalid() {
+                h_pipe = Some(h);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let h = h_pipe?;
+    let mut written = 0u32;
+    if WriteFile(h, Some(&frame), Some(&mut written), None).is_err()
+        || written as usize != frame.len()
+    {
+        let _ = CloseHandle(h);
+        return None;
+    }
+    let mut len_buf = [0u8; 4];
+    let mut got = 0u32;
+    if ReadFile(h, Some(&mut len_buf), Some(&mut got), None).is_err() || got != 4 {
+        let _ = CloseHandle(h);
+        return None;
+    }
+    let resp_len = u32::from_le_bytes(len_buf) as usize;
+    if resp_len == 0 || resp_len > 8 * 1024 * 1024 {
+        let _ = CloseHandle(h);
+        return None;
+    }
+    let mut payload = vec![0u8; resp_len];
+    let mut off = 0usize;
+    while off < resp_len {
+        let mut r = 0u32;
+        if ReadFile(h, Some(&mut payload[off..]), Some(&mut r), None).is_err() || r == 0 {
+            let _ = CloseHandle(h);
+            return None;
+        }
+        off += r as usize;
+    }
+    let _ = CloseHandle(h);
+    decode_frame(&payload).ok()
+}
+
+pub fn mark_socket_escrow_adopted(
+    handle_value: u64,
+    escrow_id: [u8; 16],
+    bound_sockaddr: Vec<u8>,
+    peer_sockaddr: Vec<u8>,
+) {
+    if handle_value == 0 || bound_sockaddr.is_empty() || peer_sockaddr.is_empty() {
+        return;
+    }
+    let _g = ReentrancyGuard::force_enter();
+    if let Ok(mut guard) = ESCROWED_SOCKET_HANDLES.lock() {
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.insert(handle_value, (escrow_id, bound_sockaddr, peer_sockaddr));
+    }
+}
 
 pub fn clear_tid_remaps() {
     TID_REMAP_COUNT.store(0, Ordering::Release);
@@ -1280,6 +1411,7 @@ fn register_new_socket(handle_value: u64, af: i32, sock_type: i32, protocol: i32
             is_accepted_peer: false,
             non_blocking: false,
             unread_recv_bytes: Vec::new(),
+            escrow_id: [0u8; 16],
         });
     }
 }
@@ -1341,10 +1473,10 @@ pub unsafe fn record_connected_socket_endpoints(s: usize, is_accepted_peer: bool
     if let Ok(mut list) = SOCKET_LEDGER.lock() {
         if let Some(entry) = list.iter_mut().find(|x| x.handle_value == s as u64) {
             if !local_bytes.is_empty() {
-                entry.bound_sockaddr = local_bytes;
+                entry.bound_sockaddr = local_bytes.clone();
             }
             if !peer_bytes.is_empty() {
-                entry.peer_sockaddr = peer_bytes;
+                entry.peer_sockaddr = peer_bytes.clone();
             }
             if is_accepted_peer {
                 entry.is_accepted_peer = true;
@@ -1359,13 +1491,85 @@ pub unsafe fn record_connected_socket_endpoints(s: usize, is_accepted_peer: bool
                 reuse_addr: false,
                 tcp_nodelay: false,
                 ipv6_v6only: None,
-                bound_sockaddr: local_bytes,
+                bound_sockaddr: local_bytes.clone(),
                 listening_backlog: None,
-                peer_sockaddr: peer_bytes,
+                peer_sockaddr: peer_bytes.clone(),
                 is_accepted_peer,
                 non_blocking: false,
                 unread_recv_bytes: Vec::new(),
+                escrow_id: [0u8; 16],
             });
+        }
+    }
+
+    if !local_bytes.is_empty() && !peer_bytes.is_empty() {
+        if let Ok(pipe_raw) = std::env::var(ENV_TCP_ESCROW_PIPE) {
+            if !pipe_raw.trim().is_empty() {
+                let existing_id = ESCROWED_SOCKET_HANDLES.lock().ok().and_then(|g| {
+                    g.as_ref().and_then(|m| m.get(&(s as u64))).and_then(|(id, b, p)| {
+                        if *id != [0u8; 16] && *b == local_bytes && *p == peer_bytes {
+                            Some(*id)
+                        } else {
+                            None
+                        }
+                    })
+                });
+                if let Some(eid) = existing_id {
+                    if let Ok(mut list) = SOCKET_LEDGER.lock() {
+                        if let Some(entry) = list.iter_mut().find(|x| x.handle_value == s as u64) {
+                            entry.escrow_id = eid;
+                        }
+                    }
+                } else if let Some(EscrowControlResp::EscrowPid(escrow_pid)) =
+                    send_escrow_pipe_rpc(&pipe_raw, &EscrowControlReq::QueryEscrowPid)
+                {
+                    if let Ok(ws2) = GetModuleHandleW(w!("ws2_32.dll")) {
+                        if let Some(dup_fn_ptr) = GetProcAddress(ws2, s!("WSADuplicateSocketW")) {
+                            let dup_fn: WsaDuplicateSocketWFn = std::mem::transmute(dup_fn_ptr);
+                            let mut pinfo: WsaProtocolInfoWRaw = std::mem::zeroed();
+                            if dup_fn(s, escrow_pid, &mut pinfo) == 0 {
+                                let mut eid = [0u8; 16];
+                                let _ = ntcr_sys::csprng_bytes(&mut eid);
+                                if eid == [0u8; 16] {
+                                    eid[0] = 1;
+                                    eid[8..16].copy_from_slice(&(s as u64).to_le_bytes());
+                                }
+                                let proto_bytes = std::slice::from_raw_parts(
+                                    &pinfo as *const WsaProtocolInfoWRaw as *const u8,
+                                    std::mem::size_of::<WsaProtocolInfoWRaw>(),
+                                )
+                                .to_vec();
+                                let reg = EscrowControlReq::RegisterSocket {
+                                    meta: EscrowedSocketMeta {
+                                        escrow_id: eid,
+                                        source_pid: real_current_pid_fast(),
+                                        source_socket_handle: s as u64,
+                                        bound_sockaddr: local_bytes.clone(),
+                                        peer_sockaddr: peer_bytes.clone(),
+                                    },
+                                    proto_info_bytes: proto_bytes,
+                                };
+                                if matches!(
+                                    send_escrow_pipe_rpc(&pipe_raw, &reg),
+                                    Some(EscrowControlResp::Registered { .. })
+                                ) {
+                                    if let Ok(mut list) = SOCKET_LEDGER.lock() {
+                                        if let Some(entry) =
+                                            list.iter_mut().find(|x| x.handle_value == s as u64)
+                                        {
+                                            entry.escrow_id = eid;
+                                        }
+                                    }
+                                    if let Ok(mut eg) = ESCROWED_SOCKET_HANDLES.lock() {
+                                        eg.get_or_insert_with(HashMap::new)
+                                            .insert(s as u64, (eid, local_bytes, peer_bytes));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -2190,15 +2394,36 @@ pub fn notify_handle_closed(hval: u64) {
             }
         }
     }
+    let escrowed_ep = ESCROWED_SOCKET_HANDLES
+        .lock()
+        .ok()
+        .and_then(|mut g| g.as_mut().and_then(|m| m.remove(&hval)));
+    if let Some((escrow_id, bound_sockaddr, peer_sockaddr)) = escrowed_ep {
+        if let Ok(pipe_raw) = std::env::var(ENV_TCP_ESCROW_PIPE) {
+            if !pipe_raw.trim().is_empty() {
+                unsafe {
+                    let _ = send_escrow_pipe_rpc(
+                        &pipe_raw,
+                        &EscrowControlReq::ReleaseById {
+                            escrow_id,
+                            bound_sockaddr,
+                            peer_sockaddr,
+                        },
+                    );
+                }
+            }
+        }
+    }
 }
 
 pub unsafe extern "system" fn hook_ws_closesocket(s: usize) -> i32 {
-    if is_ledger_active() && !is_in_reentrancy() {
+    let orig: WsClosesocketFn = std::mem::transmute(ORIG_WS_CLOSESOCKET.load(Ordering::Acquire));
+    let rc = orig(s);
+    if rc == 0 && is_ledger_active() && !is_in_reentrancy() {
         let _g = ReentrancyGuard::force_enter();
         notify_handle_closed(s as u64);
     }
-    let orig: WsClosesocketFn = std::mem::transmute(ORIG_WS_CLOSESOCKET.load(Ordering::Acquire));
-    orig(s)
+    rc
 }
 
 unsafe extern "system" fn hook_accept_ex(

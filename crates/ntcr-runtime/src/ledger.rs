@@ -266,16 +266,17 @@ pub unsafe extern "system" fn hook_nt_create_semaphore(
 }
 
 pub unsafe extern "system" fn hook_nt_close(handle: *mut c_void) -> i32 {
+    let orig: NtCloseFn = std::mem::transmute(ORIG_NT_CLOSE.load(Ordering::Acquire));
+    let st = orig(handle);
     let hval = handle as u64;
-    if LEDGER_ACTIVE.load(Ordering::Acquire) && !is_in_reentrancy() && hval != 0 {
+    if nt_ok(st) && LEDGER_ACTIVE.load(Ordering::Acquire) && !is_in_reentrancy() && hval != 0 {
         let _guard = ReentrancyGuard::force_enter();
         if let Ok(mut guard) = SYNC_LEDGER.lock() {
             guard.retain(|x| x.handle_value != hval);
         }
         crate::iocp::notify_handle_closed(hval);
     }
-    let orig: NtCloseFn = std::mem::transmute(ORIG_NT_CLOSE.load(Ordering::Acquire));
-    orig(handle)
+    st
 }
 
 pub unsafe extern "system" fn hook_nt_wait_for_single_object(
@@ -289,51 +290,55 @@ pub unsafe extern "system" fn hook_nt_wait_for_single_object(
         return orig(handle, alertable, timeout);
     }
     check_quiesce_barrier();
-    let _wait_cnt = KernelWaitCounter::enter();
+    let st = (|| {
+        let _wait_cnt = KernelWaitCounter::enter();
 
-    if !timeout.is_null() {
-        let raw_to = *timeout;
-        if raw_to >= 0 {
-            let pid_before = real_current_pid_fast();
-            let st = orig(handle, alertable, timeout);
-            if real_current_pid_fast() != pid_before && st != 0 && st != 0x0000_0102 {
-                return orig(handle, alertable, timeout);
+        if !timeout.is_null() {
+            let raw_to = *timeout;
+            if raw_to >= 0 {
+                let pid_before = real_current_pid_fast();
+                let st = orig(handle, alertable, timeout);
+                if real_current_pid_fast() != pid_before && st != 0 && st != 0x0000_0102 {
+                    return orig(handle, alertable, timeout);
+                }
+                return st;
             }
-            return st;
+            let mut remaining_100ns = -raw_to;
+            let slice_100ns: i64 = 200_000;
+            while remaining_100ns > 0 {
+                let step = remaining_100ns.min(slice_100ns);
+                let mut rel = -step;
+                let pid_before = real_current_pid_fast();
+                let st = orig(handle, alertable, &mut rel);
+                let pid_after = real_current_pid_fast();
+                if pid_after != pid_before {
+                    continue;
+                }
+                if st == 0x0000_0102 {
+                    remaining_100ns -= step;
+                    continue;
+                }
+                return st;
+            }
+            0x0000_0102
+        } else {
+            let slice_100ns: i64 = 200_000;
+            loop {
+                let mut rel = -slice_100ns;
+                let pid_before = real_current_pid_fast();
+                let st = orig(handle, alertable, &mut rel);
+                if real_current_pid_fast() != pid_before {
+                    continue;
+                }
+                if st == 0x0000_0102 {
+                    continue;
+                }
+                return st;
+            }
         }
-        let mut remaining_100ns = -raw_to;
-        let slice_100ns: i64 = 200_000;
-        while remaining_100ns > 0 {
-            let step = remaining_100ns.min(slice_100ns);
-            let mut rel = -step;
-            let pid_before = real_current_pid_fast();
-            let st = orig(handle, alertable, &mut rel);
-            let pid_after = real_current_pid_fast();
-            if pid_after != pid_before {
-                continue;
-            }
-            if st == 0x0000_0102 {
-                remaining_100ns -= step;
-                continue;
-            }
-            return st;
-        }
-        0x0000_0102
-    } else {
-        let slice_100ns: i64 = 200_000;
-        loop {
-            let mut rel = -slice_100ns;
-            let pid_before = real_current_pid_fast();
-            let st = orig(handle, alertable, &mut rel);
-            if real_current_pid_fast() != pid_before {
-                continue;
-            }
-            if st == 0x0000_0102 {
-                continue;
-            }
-            return st;
-        }
-    }
+    })();
+    check_quiesce_barrier();
+    st
 }
 
 pub unsafe extern "system" fn hook_nt_wait_for_multiple_objects(
@@ -349,50 +354,54 @@ pub unsafe extern "system" fn hook_nt_wait_for_multiple_objects(
         return orig(count, handles, wait_type, alertable, timeout);
     }
     check_quiesce_barrier();
-    let _wait_cnt = KernelWaitCounter::enter();
+    let st = (|| {
+        let _wait_cnt = KernelWaitCounter::enter();
 
-    if !timeout.is_null() {
-        let raw_to = *timeout;
-        if raw_to >= 0 {
-            let pid_before = real_current_pid_fast();
-            let st = orig(count, handles, wait_type, alertable, timeout);
-            if real_current_pid_fast() != pid_before && st != 0 && st != 0x0000_0102 {
-                return orig(count, handles, wait_type, alertable, timeout);
+        if !timeout.is_null() {
+            let raw_to = *timeout;
+            if raw_to >= 0 {
+                let pid_before = real_current_pid_fast();
+                let st = orig(count, handles, wait_type, alertable, timeout);
+                if real_current_pid_fast() != pid_before && st != 0 && st != 0x0000_0102 {
+                    return orig(count, handles, wait_type, alertable, timeout);
+                }
+                return st;
             }
-            return st;
+            let mut remaining_100ns = -raw_to;
+            let slice_100ns: i64 = 200_000;
+            while remaining_100ns > 0 {
+                let step = remaining_100ns.min(slice_100ns);
+                let mut rel = -step;
+                let pid_before = real_current_pid_fast();
+                let st = orig(count, handles, wait_type, alertable, &mut rel);
+                if real_current_pid_fast() != pid_before {
+                    continue;
+                }
+                if st == 0x0000_0102 {
+                    remaining_100ns -= step;
+                    continue;
+                }
+                return st;
+            }
+            0x0000_0102
+        } else {
+            let slice_100ns: i64 = 200_000;
+            loop {
+                let mut rel = -slice_100ns;
+                let pid_before = real_current_pid_fast();
+                let st = orig(count, handles, wait_type, alertable, &mut rel);
+                if real_current_pid_fast() != pid_before {
+                    continue;
+                }
+                if st == 0x0000_0102 {
+                    continue;
+                }
+                return st;
+            }
         }
-        let mut remaining_100ns = -raw_to;
-        let slice_100ns: i64 = 200_000;
-        while remaining_100ns > 0 {
-            let step = remaining_100ns.min(slice_100ns);
-            let mut rel = -step;
-            let pid_before = real_current_pid_fast();
-            let st = orig(count, handles, wait_type, alertable, &mut rel);
-            if real_current_pid_fast() != pid_before {
-                continue;
-            }
-            if st == 0x0000_0102 {
-                remaining_100ns -= step;
-                continue;
-            }
-            return st;
-        }
-        0x0000_0102
-    } else {
-        let slice_100ns: i64 = 200_000;
-        loop {
-            let mut rel = -slice_100ns;
-            let pid_before = real_current_pid_fast();
-            let st = orig(count, handles, wait_type, alertable, &mut rel);
-            if real_current_pid_fast() != pid_before {
-                continue;
-            }
-            if st == 0x0000_0102 {
-                continue;
-            }
-            return st;
-        }
-    }
+    })();
+    check_quiesce_barrier();
+    st
 }
 
 pub unsafe extern "system" fn hook_nt_delay_execution(
@@ -444,6 +453,9 @@ unsafe extern "system" fn worker_entry_wrapper(raw: *mut c_void) -> u32 {
     }
     let code = start(param);
     let exit_tid = GetCurrentThreadId();
+    crate::arena::invalidate_nv_bg_tid_cache(tid);
+    crate::arena::invalidate_nv_bg_tid_cache(exit_tid);
+    crate::cuda::purge_exited_thread_ctx_stack(tid, exit_tid);
     {
         let _guard = ReentrancyGuard::force_enter();
         if let Ok(mut list) = WORKER_TIDS.lock() {

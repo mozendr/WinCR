@@ -614,6 +614,8 @@ pub fn run_from_existing_checkpoint(cfg: GuardResumeConfig) -> Result<GuardSessi
         strict_fidelity: false,
         virtualize_pid: false,
         tcp_proxy_pipe: None,
+        tcp_escrow_pipe: None,
+        gpu_weight_broker: None,
         restore_console: false,
     });
     let (restore_rec, h_proc) = match restore_res {
@@ -999,6 +1001,8 @@ fn supervise_loop(
                     strict_fidelity: false,
                     virtualize_pid: false,
                     tcp_proxy_pipe: None,
+                    tcp_escrow_pipe: None,
+                    gpu_weight_broker: None,
                     restore_console: false,
                 });
 

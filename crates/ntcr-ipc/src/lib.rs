@@ -21,6 +21,8 @@ pub const ENV_VIRTUAL_PID: &str = "NTCR_VIRTUAL_PID";
 pub const ENV_VIRTUAL_PPID: &str = "NTCR_VIRTUAL_PPID";
 pub const ENV_TREE_THAW_EVENT: &str = "NTCR_TREE_THAW_EVENT";
 pub const ENV_TCP_RECONNECT_FILE: &str = "NTCR_TCP_RECONNECT_FILE";
+pub const ENV_TCP_ESCROW_PIPE: &str = "NTCR_TCP_ESCROW_PIPE";
+pub const ENV_GPU_SHARED_EXTENTS_FILE: &str = "NTCR_GPU_SHARED_EXTENTS_FILE";
 pub const ENV_PROBE_DLL: &str = "NTCR_PROBE_DLL";
 
 pub const PROBE_SHM_MAGIC: u64 = 0x4E54_4352_5052_4F42;
@@ -201,9 +203,46 @@ pub enum LedgerObjectKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParentGpuExtentHint {
+    pub extent_id: u32,
+    pub dptr: u64,
+    pub size: u64,
+    pub immutable_sealed: bool,
+    #[serde(default)]
+    pub lineage_id: [u8; 16],
+    pub chunk_digests: Vec<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ParentGpuHintsEnvelope {
+    pub session_lineage_id: [u8; 16],
+    pub extents: Vec<ParentGpuExtentHint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum SharedGpuHandleKind {
+    Win32NtHandle { duplicated_handle_value: u64 },
+    Win32KmtHandle { kmt_handle: u32 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedGpuExtentSpec {
+    pub extent_id: u32,
+    pub dptr: u64,
+    pub size: u64,
+    pub handle: SharedGpuHandleKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlRequest {
     Ping,
-    PrepareCheckpoint { quiesce_workers: bool },
+    PrepareCheckpoint {
+        quiesce_workers: bool,
+        #[serde(default)]
+        parent_gpu_hints: Vec<ParentGpuExtentHint>,
+        #[serde(default)]
+        parent_gpu_hints_file: Option<String>,
+    },
     ResumeExecution,
     QueryRuntimeState,
     SetWriteWatchEpoch { epoch: u64 },
@@ -255,6 +294,12 @@ pub struct InprocFidelityReport {
     pub wait_packets_failed: Vec<u64>,
     pub iocp_associations_failed: Vec<u64>,
     pub iocp_packets_failed: usize,
+    #[serde(default)]
+    pub gpu_restore_error: Option<String>,
+    #[serde(default)]
+    pub gpu_shared_imported_bytes: u64,
+    #[serde(default)]
+    pub gpu_shared_imported_extents: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,6 +322,8 @@ pub struct LedgerWinsockSocket {
     pub non_blocking: bool,
     #[serde(default)]
     pub unread_recv_bytes: Vec<u8>,
+    #[serde(default)]
+    pub escrow_id: [u8; 16],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,6 +357,72 @@ pub enum TcpReconnectAction {
         is_ipv6: bool,
         handshake_token: [u8; 16],
     },
+    AdoptEscrowedProtocolInfo {
+        proto_info_bytes: Vec<u8>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EscrowedSocketMeta {
+    #[serde(default)]
+    pub escrow_id: [u8; 16],
+    pub source_pid: u32,
+    pub source_socket_handle: u64,
+    pub bound_sockaddr: Vec<u8>,
+    pub peer_sockaddr: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WantedEscrowSocket {
+    pub socket_handle: u64,
+    #[serde(default)]
+    pub escrow_id: [u8; 16],
+    pub bound_sockaddr: Vec<u8>,
+    pub peer_sockaddr: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum EscrowControlReq {
+    Status,
+    QueryEscrowPid,
+    RegisterSocket {
+        meta: EscrowedSocketMeta,
+        proto_info_bytes: Vec<u8>,
+    },
+    DuplicateForRestore {
+        target_pid: u32,
+        wanted_sockets: Vec<WantedEscrowSocket>,
+    },
+    ReleaseAdopted {
+        adopted_source_handles: Vec<(u32, u64)>,
+    },
+    ReleaseById {
+        escrow_id: [u8; 16],
+        bound_sockaddr: Vec<u8>,
+        peer_sockaddr: Vec<u8>,
+    },
+    ReleaseByEndpoints {
+        bound_sockaddr: Vec<u8>,
+        peer_sockaddr: Vec<u8>,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum EscrowControlResp {
+    Status {
+        escrowed_count: usize,
+        escrow_pid: u32,
+    },
+    EscrowPid(u32),
+    Registered {
+        escrow_slot: u64,
+    },
+    DuplicatedForRestore {
+        items: Vec<(u64, u32, u64, Vec<u8>)>,
+    },
+    Ack,
+    Error(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -423,6 +536,12 @@ pub struct RuntimeStateSnapshot {
     pub virtual_tid_map: Vec<(u32, u32)>,
     #[serde(default)]
     pub write_watch_epoch: u64,
+    #[serde(default)]
+    pub gpu_staged_file: Option<String>,
+    #[serde(default)]
+    pub gpu_staged_payload_file: Option<String>,
+    #[serde(default)]
+    pub gpu_unsupported_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -458,4 +577,15 @@ pub fn encode_frame<T: Serialize>(msg: &T) -> anyhow::Result<Vec<u8>> {
 pub fn decode_frame<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> anyhow::Result<T> {
     let msg = bincode::deserialize(bytes)?;
     Ok(msg)
+}
+
+pub fn normalize_escrow_pipe_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with(r"\\.\pipe\") {
+        trimmed.to_string()
+    } else if trimmed.starts_with("ntcr_escrow_") {
+        format!(r"\\.\pipe\{trimmed}")
+    } else {
+        format!(r"\\.\pipe\ntcr_escrow_{trimmed}")
+    }
 }

@@ -2304,7 +2304,8 @@ fn zero_drop_external_tcp_client_across_nodejs_crash_and_periodic_timer_fidelity
 
 #[test]
 fn p0_p1_write_watch_lifecycle_cow_recommit_proxy_isolation_and_65k_iocp() {
-    use ntcr_engine::tcp_proxy::start_tcp_stream_proxy;
+    use ntcr_engine::tcp_proxy::{send_proxy_control_rpc, start_tcp_stream_proxy};
+    use ntcr_ipc::{ProxyControlReq, ProxyControlResp};
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpStream;
     use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
@@ -2624,7 +2625,18 @@ fn p0_p1_write_watch_lifecycle_cow_recommit_proxy_isolation_and_65k_iocp() {
 
     drop(reader_a);
     drop(client_a);
-    std::thread::sleep(Duration::from_millis(40));
+    let wait_disc = Instant::now();
+    while wait_disc.elapsed() < Duration::from_secs(3) {
+        if let Ok(ProxyControlResp::Status {
+            active_sessions, ..
+        }) = send_proxy_control_rpc(&iso_pipe, &ProxyControlReq::Status)
+        {
+            if active_sessions == 1 {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 
     let mut client_c = TcpStream::connect_timeout(&proxy_addr, Duration::from_secs(3)).unwrap();
     client_c.set_nodelay(true).unwrap();
@@ -3146,4 +3158,573 @@ fn unlaunched_live_ffmpeg_mid_transcode_checkpoint_kill_and_restore() {
     );
     let final_len = fs::metadata(&out_vid).unwrap().len();
     assert!(final_len > 200_000, "unexpectedly small output {final_len}");
+}
+
+#[test]
+fn core_cuda_vmm_hibernation_incremental_skip_and_fail_closed() {
+    if !Path::new(r"C:\Windows\System32\nvcuda.dll").exists() {
+        return;
+    }
+
+    let dll = runtime_dll_path();
+    let bin = workload_bin("ntcr-cuda-worker");
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("cuda_core_ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    let vram_before_launch =
+        ntcr_engine::cuda_broker::query_nvml_global_vram_by_uuid(&[0u8; 16], 0);
+
+    let (launch_rec, h_orig) =
+        launch_instrumented(&bin, &[ws.display().to_string()], Some(&ws), &[], &dll, None, None)
+            .unwrap();
+
+    let p1_file = ws.join("phase1.ready");
+    let t0 = Instant::now();
+    while !p1_file.exists() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(20),
+            "timed out waiting for CUDA phase1.ready"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let p1_json: Value = serde_json::from_slice(&fs::read(&p1_file).unwrap()).unwrap();
+    let weights_dptr = p1_json["weights_dptr"].as_u64().unwrap();
+    let state_dptr = p1_json["state_dptr"].as_u64().unwrap();
+    let desc_dptr = p1_json["desc_dptr"].as_u64().unwrap();
+    let meta_dptr = p1_json["meta_dptr"].as_u64().unwrap();
+    assert!((0x0000_000C_0000_0000..0x0000_0010_0000_0000).contains(&weights_dptr));
+    assert!((0x0000_000C_0000_0000..0x0000_0010_0000_0000).contains(&state_dptr));
+    assert!((0x0000_000C_0000_0000..0x0000_0010_0000_0000).contains(&desc_dptr));
+    assert_eq!(meta_dptr - desc_dptr, 256);
+
+    let base_ckpt = tmp.path().join("cuda_base.ntcr");
+    let base_rec = checkpoint_process(launch_rec.pid, &base_ckpt, None).unwrap();
+    assert!(base_rec.has_cuda_gpu);
+    assert_eq!(base_rec.gpu_extents, 3);
+    assert_eq!(base_rec.gpu_dtoh_bytes, 12 * 1024 * 1024 + 16);
+    assert_eq!(base_rec.gpu_immutable_skipped_bytes, 0);
+
+    fs::write(ws.join("phase2.go"), b"1").unwrap();
+    let p2_file = ws.join("phase2.ready");
+    let t1 = Instant::now();
+    while !p2_file.exists() {
+        assert!(
+            t1.elapsed() < Duration::from_secs(20),
+            "timed out waiting for CUDA phase2.ready"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let inc_ckpt = tmp.path().join("cuda_inc.ntcr");
+    let inc_rec = checkpoint_process(launch_rec.pid, &inc_ckpt, Some(&base_ckpt)).unwrap();
+    assert!(inc_rec.incremental);
+    assert!(inc_rec.has_cuda_gpu);
+    assert_eq!(inc_rec.gpu_extents, 3);
+    assert_eq!(inc_rec.gpu_immutable_skipped_bytes, 8 * 1024 * 1024);
+    assert_eq!(inc_rec.gpu_dtoh_bytes, 4 * 1024 * 1024 + 16);
+    assert!(
+        inc_rec.file_bytes * 2 < base_rec.file_bytes,
+        "incremental GPU checkpoint ({}) should be < 50% of base ({})",
+        inc_rec.file_bytes,
+        base_rec.file_bytes
+    );
+
+    let vram_while_active =
+        ntcr_engine::cuda_broker::query_nvml_global_vram_by_uuid(&[0u8; 16], 0);
+
+    unsafe {
+        let _ = TerminateProcess(h_orig, 0);
+        let _ = WaitForSingleObject(h_orig, 5_000);
+        let _ = CloseHandle(h_orig);
+    }
+    std::thread::sleep(Duration::from_millis(120));
+
+    if let (Some((free_before, _)), Some((free_active, _)), Some((free_hibernated, _))) = (
+        vram_before_launch,
+        vram_while_active,
+        ntcr_engine::cuda_broker::query_nvml_global_vram_by_uuid(&[0u8; 16], 0),
+    ) {
+        assert!(
+            free_hibernated > free_active + 8 * 1024 * 1024,
+            "CUDA hibernation did not reclaim physical VRAM: before={free_before}, active={free_active}, hibernated={free_hibernated}"
+        );
+    }
+
+    fs::write(ws.join("finish.go"), b"1").unwrap();
+    let mut ropts = RestoreOptions::basic(inc_ckpt, dll.clone(), "cuda-restored".into());
+    ropts.workspace_root = Some(ws.clone());
+    ropts.strict_fidelity = true;
+    let (rrec, h_rest) = restore_from_image(&ropts).unwrap();
+    assert!(rrec.cuda_gpu_restored);
+    assert_eq!(rrec.gpu_extents_restored, 3);
+    assert_ne!(rrec.restored_pid, launch_rec.pid);
+
+    let mut ec = 1u32;
+    unsafe {
+        let w = WaitForSingleObject(h_rest, 25_000);
+        assert_eq!(w, WAIT_OBJECT_0, "restored CUDA worker timed out");
+        let _ = GetExitCodeProcess(h_rest, &mut ec);
+        let _ = CloseHandle(h_rest);
+    }
+    assert_eq!(ec, 0, "restored CUDA worker exited with 0x{ec:08x}");
+
+    let done_json: Value =
+        serde_json::from_slice(&fs::read(ws.join("cuda_done.json")).unwrap()).unwrap();
+    assert_eq!(done_json["bitwise_match"].as_bool(), Some(true));
+    assert_eq!(done_json["suballoc_range_verified"].as_bool(), Some(true));
+    assert_eq!(done_json["post_seal_write_rejected"].as_bool(), Some(true));
+    assert_eq!(done_json["vmm_freelist_reused"].as_bool(), Some(true));
+    assert_eq!(done_json["translator_apis_ok"].as_bool(), Some(true));
+    assert_eq!(done_json["global_step_count"].as_u64(), Some(8));
+    assert_eq!(done_json["unqueried_global_accum"].as_u64(), Some(198));
+    assert_eq!(done_json["meta_epochs_run"].as_u64(), Some(8));
+    assert_eq!(
+        done_json["canonical_ctx_before"].as_u64(),
+        done_json["canonical_ctx_after"].as_u64()
+    );
+    assert_eq!(done_json["final_pid"].as_u64(), Some(rrec.restored_pid as u64));
+
+    let other_ws = tmp.path().join("cuda_other_lineage_ws");
+    fs::create_dir_all(&other_ws).unwrap();
+    let (other_launch, h_other) = launch_instrumented(
+        &bin,
+        &[other_ws.display().to_string()],
+        Some(&other_ws),
+        &[("NTCR_CUDA_WEIGHT_SEED".into(), "0x13579BDF".into())],
+        &dll,
+        None,
+        None,
+    )
+    .unwrap();
+    let tp1 = Instant::now();
+    while !other_ws.join("phase1.ready").exists() {
+        assert!(tp1.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let other_p1: Value =
+        serde_json::from_slice(&fs::read(other_ws.join("phase1.ready")).unwrap()).unwrap();
+    assert_eq!(other_p1["weights_dptr"].as_u64(), Some(weights_dptr));
+    fs::write(other_ws.join("phase2.go"), b"1").unwrap();
+    let tp2 = Instant::now();
+    while !other_ws.join("phase2.ready").exists() {
+        assert!(tp2.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let cross_inc_ckpt = tmp.path().join("cuda_cross_lineage.ntcr");
+    let cross_rec =
+        checkpoint_process(other_launch.pid, &cross_inc_ckpt, Some(&base_ckpt)).unwrap();
+    assert_eq!(
+        cross_rec.gpu_immutable_skipped_bytes, 0,
+        "unrelated parent lineage must never skip sealed weight DtoH"
+    );
+    assert_eq!(cross_rec.gpu_dtoh_bytes, 12 * 1024 * 1024 + 16);
+    unsafe {
+        let _ = TerminateProcess(h_other, 0);
+        let _ = WaitForSingleObject(h_other, 5_000);
+        let _ = CloseHandle(h_other);
+    }
+    fs::write(other_ws.join("finish.go"), b"1").unwrap();
+    let mut cross_ropts =
+        RestoreOptions::basic(cross_inc_ckpt, dll.clone(), "cuda-cross-restored".into());
+    cross_ropts.workspace_root = Some(other_ws.clone());
+    cross_ropts.strict_fidelity = true;
+    let (_, h_cross_rest) = restore_from_image(&cross_ropts).unwrap();
+    let mut cross_ec = 1u32;
+    unsafe {
+        let w = WaitForSingleObject(h_cross_rest, 25_000);
+        assert_eq!(w, WAIT_OBJECT_0);
+        let _ = GetExitCodeProcess(h_cross_rest, &mut cross_ec);
+        let _ = CloseHandle(h_cross_rest);
+    }
+    assert_eq!(cross_ec, 0);
+    let other_done: Value =
+        serde_json::from_slice(&fs::read(other_ws.join("cuda_done.json")).unwrap()).unwrap();
+    assert_eq!(other_done["bitwise_match"].as_bool(), Some(true));
+    assert_ne!(
+        other_done["gpu_state_blake3"].as_str(),
+        done_json["gpu_state_blake3"].as_str()
+    );
+
+    let bad_ws = tmp.path().join("cuda_managed_ws");
+    fs::create_dir_all(&bad_ws).unwrap();
+    let (bad_launch, h_bad) = launch_instrumented(
+        &bin,
+        &[
+            bad_ws.display().to_string(),
+            "--test-unsupported-managed".into(),
+        ],
+        Some(&bad_ws),
+        &[],
+        &dll,
+        None,
+        None,
+    )
+    .unwrap();
+    let t2 = Instant::now();
+    while !bad_ws.join("managed.ready").exists() {
+        assert!(t2.elapsed() < Duration::from_secs(15));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let bad_ckpt = tmp.path().join("should_fail_managed.ntcr");
+    let bad_err = checkpoint_process(bad_launch.pid, &bad_ckpt, None).unwrap_err();
+    assert!(
+        format!("{bad_err:#}").contains("cuMemAllocManaged"),
+        "expected fail-closed cuMemAllocManaged rejection, got: {bad_err:#}"
+    );
+    fs::write(bad_ws.join("managed.stop"), b"1").unwrap();
+    unsafe {
+        let _ = WaitForSingleObject(h_bad, 5_000);
+        let _ = TerminateProcess(h_bad, 0);
+        let _ = CloseHandle(h_bad);
+    }
+}
+
+#[test]
+fn core_cuda_shared_vram_weights_four_way_fork() {
+    if !Path::new(r"C:\Windows\System32\nvcuda.dll").exists() {
+        return;
+    }
+
+    let dll = runtime_dll_path();
+    let bin = workload_bin("ntcr-cuda-worker");
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("cuda_fork_ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    let (launch_rec, h_orig) = launch_instrumented(
+        &bin,
+        &[ws.display().to_string(), "--hold-vram".into()],
+        Some(&ws),
+        &[],
+        &dll,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let t0 = Instant::now();
+    while !ws.join("phase1.ready").exists() {
+        assert!(t0.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    fs::write(ws.join("phase2.go"), b"1").unwrap();
+    let t1 = Instant::now();
+    while !ws.join("phase2.ready").exists() {
+        assert!(t1.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let fork_ckpt = tmp.path().join("cuda_fork_template.ntcr");
+    let ckpt_rec = checkpoint_process(launch_rec.pid, &fork_ckpt, None).unwrap();
+    assert!(ckpt_rec.has_cuda_gpu);
+
+    unsafe {
+        let _ = TerminateProcess(h_orig, 0);
+        let _ = WaitForSingleObject(h_orig, 5_000);
+        let _ = CloseHandle(h_orig);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+
+    fs::write(ws.join("finish.go"), b"1").unwrap();
+    let mut specs = Vec::with_capacity(4);
+    let mut overlays = Vec::with_capacity(4);
+    for idx in 0..4usize {
+        let ov = tmp.path().join(format!("gpu_branch_{idx}"));
+        fs::create_dir_all(&ov).unwrap();
+        let bias = 101 + (idx as u32) * 31;
+        fs::write(ov.join("branch_cfg.json"), format!("{{\"bias\": {bias}}}")).unwrap();
+        overlays.push((ov.clone(), bias));
+        specs.push(BranchSpec {
+            branch_id: format!("gpu-b{idx}"),
+            extra_env: Vec::new(),
+            overlay_dir: Some(ov),
+            stdout_log: Some(tmp.path().join(format!("gpu_b{idx}.log"))),
+        });
+    }
+
+    let matrix = fork_branches_from_image(&fork_ckpt, &dll, Some(&ws), &specs, None).unwrap();
+    assert_eq!(matrix.branch_count, 4);
+    assert_eq!(matrix.gpu_shared_weights_bytes, 8 * 1024 * 1024);
+    for br in &matrix.branches {
+        assert_eq!(br.receipt.gpu_shared_imported_bytes, 8 * 1024 * 1024);
+        assert_eq!(br.receipt.gpu_shared_imported_extents, 1);
+    }
+
+    let tw = Instant::now();
+    loop {
+        let ready = overlays
+            .iter()
+            .filter(|(ov, _)| ov.join("cuda_done.json").exists())
+            .count();
+        if ready == 4 {
+            break;
+        }
+        assert!(
+            tw.elapsed() < Duration::from_secs(30),
+            "timed out waiting for 4 concurrent shared-VRAM CUDA fork branches"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    fs::write(ws.join("release_vram.go"), b"1").unwrap();
+
+    let mut seen_digests = std::collections::HashSet::new();
+    for (idx, (ov, expected_bias)) in overlays.iter().enumerate() {
+        let bpid = matrix.branches[idx].pid;
+        if let Ok(hp) = unsafe {
+            windows::Win32::System::Threading::OpenProcess(
+                windows::Win32::System::Threading::PROCESS_SYNCHRONIZE
+                    | windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                bpid,
+            )
+        } {
+            unsafe {
+                let w = WaitForSingleObject(hp, 15_000);
+                assert_eq!(w, WAIT_OBJECT_0);
+                let mut ec = 1u32;
+                let _ = GetExitCodeProcess(hp, &mut ec);
+                let _ = CloseHandle(hp);
+                assert_eq!(ec, 0, "forked CUDA branch {idx} failed with 0x{ec:08x}");
+            }
+        }
+        let rep: Value =
+            serde_json::from_slice(&fs::read(ov.join("cuda_done.json")).unwrap()).unwrap();
+        assert_eq!(rep["bitwise_match"].as_bool(), Some(true));
+        assert_eq!(rep["final_bias"].as_u64(), Some(*expected_bias as u64));
+        assert_eq!(rep["final_pid"].as_u64(), Some(bpid as u64));
+        let digest = rep["gpu_state_blake3"].as_str().unwrap().to_string();
+        assert!(seen_digests.insert(digest));
+    }
+}
+
+#[test]
+fn core_unproxied_tcp_escrow_crash_inflight_frames_and_class61_iocp_restore() {
+    use ntcr_engine::tcp_escrow::send_escrow_control_rpc;
+    use ntcr_ipc::{EscrowControlReq, EscrowControlResp, ENV_TCP_ESCROW_PIPE};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let dll = runtime_dll_path();
+    let ntcr_exe = workload_bin("ntcr");
+    let worker_bin = workload_bin("ntcr-tcp-escrow-worker");
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("escrow_ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    let pipe_tag = format!("core_e2e_{}", std::process::id());
+    let mut escrow_daemon = Command::new(&ntcr_exe)
+        .args(["escrow", "--ctl-pipe", &pipe_tag])
+        .spawn()
+        .unwrap();
+
+    let td = Instant::now();
+    loop {
+        if let Ok(EscrowControlResp::Status { escrow_pid, .. }) =
+            send_escrow_control_rpc(&pipe_tag, &EscrowControlReq::Status)
+        {
+            assert_eq!(escrow_pid, escrow_daemon.id());
+            break;
+        }
+        assert!(td.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let (launch_rec, h_srv) = launch_instrumented(
+        &worker_bin,
+        &[ws.display().to_string()],
+        Some(&ws),
+        &[(ENV_TCP_ESCROW_PIPE.into(), pipe_tag.clone())],
+        &dll,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let ts = Instant::now();
+    while !ws.join("escrow_srv.ready").exists() {
+        assert!(ts.elapsed() < Duration::from_secs(15));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let srv_ready: Value =
+        serde_json::from_slice(&fs::read(ws.join("escrow_srv.ready")).unwrap()).unwrap();
+    let port = srv_ready["port"].as_u64().unwrap() as u16;
+
+    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client.set_nodelay(true).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let local_before = client.local_addr().unwrap();
+
+    let send_req = |stream: &mut TcpStream, seq: u32, payload: &[u8; 32]| {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "seq": seq,
+            "payload": payload,
+        }))
+        .unwrap();
+        stream
+            .write_all(&(body.len() as u32).to_le_bytes())
+            .unwrap();
+        stream.write_all(&body).unwrap();
+        stream.flush().unwrap();
+    };
+    let recv_resp = |stream: &mut TcpStream| -> Value {
+        let mut lb = [0u8; 4];
+        stream.read_exact(&mut lb).unwrap();
+        let n = u32::from_le_bytes(lb) as usize;
+        let mut body = vec![0u8; n];
+        stream.read_exact(&mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    };
+    let advance_rolling = |prev: &[u8; 32], seq: u32, payload: &[u8; 32]| -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(prev);
+        h.update(&seq.to_le_bytes());
+        h.update(payload);
+        *h.finalize().as_bytes()
+    };
+
+    let mut expected_rolling = [0u8; 32];
+    let mut orig_sock_slot = 0u64;
+    for seq in 1..=3u32 {
+        let payload = [(seq as u8).wrapping_mul(19); 32];
+        expected_rolling = advance_rolling(&expected_rolling, seq, &payload);
+        send_req(&mut client, seq, &payload);
+        let resp = recv_resp(&mut client);
+        assert_eq!(resp["seq"].as_u64(), Some(seq as u64));
+        assert_eq!(resp["responder_pid"].as_u64(), Some(launch_rec.pid as u64));
+        let got_hash: Vec<u8> = resp["rolling_blake3"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap() as u8)
+            .collect();
+        assert_eq!(got_hash.as_slice(), &expected_rolling);
+        orig_sock_slot = resp["socket_handle"].as_u64().unwrap();
+    }
+    assert!(orig_sock_slot > 0);
+
+    let tc = Instant::now();
+    while !ws.join("ckpt.ready").exists() {
+        assert!(tc.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    match send_escrow_control_rpc(&pipe_tag, &EscrowControlReq::Status).unwrap() {
+        EscrowControlResp::Status { escrowed_count, .. } => assert_eq!(escrowed_count, 1),
+        other => panic!("unexpected escrow status: {other:?}"),
+    }
+
+    let srv_ckpt = tmp.path().join("escrowed_srv.ntcr");
+    let _ = checkpoint_process(launch_rec.pid, &srv_ckpt, None).unwrap();
+
+    let live_conflict_ws = tmp.path().join("escrow_live_conflict_ws");
+    fs::create_dir_all(&live_conflict_ws).unwrap();
+    let mut live_ropts =
+        RestoreOptions::basic(srv_ckpt.clone(), dll.clone(), "escrow-live-conflict".into());
+    live_ropts.workspace_root = Some(live_conflict_ws);
+    live_ropts.tcp_escrow_pipe = Some(pipe_tag.clone());
+    live_ropts.strict_fidelity = true;
+    let live_err = restore_from_image(&live_ropts).unwrap_err();
+    assert!(
+        format!("{live_err:#}").contains("still owned by live pid"),
+        "expected fail-closed live owner rejection, got: {live_err:#}"
+    );
+
+    unsafe {
+        let _ = TerminateProcess(h_srv, 0);
+        let _ = WaitForSingleObject(h_srv, 5_000);
+        let _ = CloseHandle(h_srv);
+    }
+
+    let p4 = [4u8.wrapping_mul(19); 32];
+    let exp4 = advance_rolling(&expected_rolling, 4, &p4);
+    send_req(&mut client, 4, &p4);
+    let p5 = [5u8.wrapping_mul(19); 32];
+    let exp5 = advance_rolling(&exp4, 5, &p5);
+    send_req(&mut client, 5, &p5);
+    expected_rolling = exp5;
+
+    fs::write(ws.join("post_ckpt.go"), b"1").unwrap();
+    let mut ropts =
+        RestoreOptions::basic(srv_ckpt.clone(), dll.clone(), "escrow-restored".into());
+    ropts.workspace_root = Some(ws.clone());
+    ropts.tcp_escrow_pipe = Some(pipe_tag.clone());
+    ropts.strict_fidelity = true;
+    let (rrec, h_rest) = restore_from_image(&ropts).unwrap();
+    assert_ne!(rrec.restored_pid, launch_rec.pid);
+
+    for (seq, exp_h) in [(4u32, exp4), (5u32, exp5)] {
+        let resp = recv_resp(&mut client);
+        assert_eq!(resp["seq"].as_u64(), Some(seq as u64));
+        assert_eq!(
+            resp["responder_pid"].as_u64(),
+            Some(rrec.restored_pid as u64)
+        );
+        assert_eq!(resp["socket_handle"].as_u64(), Some(orig_sock_slot));
+        let got_hash: Vec<u8> = resp["rolling_blake3"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap() as u8)
+            .collect();
+        assert_eq!(got_hash.as_slice(), &exp_h);
+    }
+
+    for seq in 6..=8u32 {
+        let payload = [(seq as u8).wrapping_mul(19); 32];
+        expected_rolling = advance_rolling(&expected_rolling, seq, &payload);
+        send_req(&mut client, seq, &payload);
+        let resp = recv_resp(&mut client);
+        assert_eq!(resp["seq"].as_u64(), Some(seq as u64));
+        assert_eq!(
+            resp["responder_pid"].as_u64(),
+            Some(rrec.restored_pid as u64)
+        );
+        assert_eq!(resp["socket_handle"].as_u64(), Some(orig_sock_slot));
+        let got_hash: Vec<u8> = resp["rolling_blake3"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap() as u8)
+            .collect();
+        assert_eq!(got_hash.as_slice(), &expected_rolling);
+    }
+
+    assert_eq!(client.local_addr().unwrap(), local_before);
+    let mut eof_probe = [0u8; 8];
+    let eof_n = client.read(&mut eof_probe).unwrap();
+    assert_eq!(eof_n, 0, "expected clean TCP FIN after server closesocket");
+
+    unsafe {
+        let w = WaitForSingleObject(h_rest, 15_000);
+        assert_eq!(w, WAIT_OBJECT_0);
+        let mut ec = 1u32;
+        let _ = GetExitCodeProcess(h_rest, &mut ec);
+        let _ = CloseHandle(h_rest);
+        assert_eq!(ec, 0);
+    }
+
+    match send_escrow_control_rpc(&pipe_tag, &EscrowControlReq::Status).unwrap() {
+        EscrowControlResp::Status { escrowed_count, .. } => assert_eq!(escrowed_count, 0),
+        other => panic!("unexpected post-close escrow status: {other:?}"),
+    }
+
+    let missing_ws = tmp.path().join("escrow_missing_ws");
+    fs::create_dir_all(&missing_ws).unwrap();
+    let mut missing_ropts =
+        RestoreOptions::basic(srv_ckpt, dll, "escrow-missing-fail-closed".into());
+    missing_ropts.workspace_root = Some(missing_ws);
+    missing_ropts.tcp_escrow_pipe = Some(pipe_tag.clone());
+    missing_ropts.strict_fidelity = true;
+    let missing_err = restore_from_image(&missing_ropts).unwrap_err();
+    assert!(
+        format!("{missing_err:#}").contains("missing expected socket"),
+        "expected fail-closed missing socket rejection, got: {missing_err:#}"
+    );
+
+    let _ = send_escrow_control_rpc(&pipe_tag, &EscrowControlReq::Shutdown);
+    let _ = escrow_daemon.wait();
 }

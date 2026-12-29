@@ -2,15 +2,16 @@
 
 Process checkpoint, restore, fast branching, and syscall rollback for x64 Windows in unprivileged user mode.
 
-Unlike Linux, Windows has no fork syscall. Copying raw memory from one Windows process into another faults inside ntdll because each PID initializes its own heap cookies, loader structures, and worker pools, while sockets, pipes, and I/O completion ports remain bound to kernel handles. When a stateful Windows process crashes or needs isolated worker copies, the usual answer is a cold restart through CreateProcess.
+Unlike Linux, Windows got no fork syscall. Copying raw memory from one Windows process into another faults inside ntdll because each PID initializes its own heap cookies, loader structures, and worker pools, while sockets, pipes, I/O completion ports, and WDDM GPU contexts remain bound to kernel handles. When a stateful Windows process crashes or needs isolated worker copies, the usual answer is a cold restart through CreateProcess.
 
-WinCR avoids a kernel driver by separating application memory from per PID Windows system state. Targets started under WinCR place application heaps and VirtualAlloc reservations (including Node.js V8 cages and CPython arenas) inside fixed virtual address ranges tracked with MEM_WRITE_WATCH, while Windows system DLLs and OS loader structures stay native to each PID. WinCR can also attach directly to an already running x64 process by PID, freeze and catalog its native heaps, CRT descriptors, TLS bitmaps, and kernel handles through a temporary probe, and restore or branch it onto new PIDs with the WinCR runtime active for subsequent incremental dumps. Across both paths, WinCR maps saved memory as shared PAGE_WRITECOPY views, migrates process trees and live TCP sessions, and rolls back destructive file, registry, or network calls prior to kernel entry.
+WinCR avoids a kernel driver by separating application memory and device allocations from per PID Windows system state. Targets started under WinCR place application heaps and VirtualAlloc reservations (including Node.js V8 cages and CPython arenas) inside fixed virtual address ranges tracked with MEM_WRITE_WATCH, map CUDA Driver API allocations at deterministic virtual addresses through Virtual Memory Management, and keep Windows system DLLs and OS loader structures native to each PID. WinCR can also attach directly to an already running x64 process by PID, freeze and catalog its native heaps, CRT descriptors, TLS bitmaps, and kernel handles through a temporary probe, and restore or branch it onto new PIDs with the WinCR runtime active for subsequent incremental dumps. Across CPU and CUDA workloads, WinCR maps saved memory as shared PAGE_WRITECOPY views, shares read only VRAM weight tensors across parallel branches, migrates process trees and live TCP sessions, and rolls back destructive file, registry, or network calls prior to kernel entry.
 
 [![WinCR demo](assets/wincr_demo.gif)](assets/wincr_demo.mp4)
 
 ## Design
 
 ```text
+0x0000_000C_0000_0000 .. 0x0000_0010_0000_0000   CUDA VMM Arena (16 GiB, 2 MiB extents & slabs)
 0x0000_0180_0000_0000 .. 0x0000_0184_0000_0000   Application Heap Arena (16 GiB, 64 KB aligned, MEM_WRITE_WATCH)
 0x0000_0190_0000_0000 .. 0x0000_01D0_0000_0000   VirtualAlloc / V8 Arena (256 GiB, 64 KB aligned, MEM_WRITE_WATCH)
 0x0000_02F0_0000_0000                            Pinned WinCR Runtime DLL (/DYNAMICBASE:NO)
@@ -20,23 +21,27 @@ Native PEB.ProcessHeap & Win32 system DLLs       Windows OS substrate (preserved
 
 During a checkpoint, tracked threads park at restartable wait hooks while PssCaptureSnapshot clones the virtual address space and records thread contexts (including AVX2 register state), letting the live target resume while pages serialize to disk. Incremental dumps query dirty 4 KB pages from the Windows MMU through GetWriteWatch, falling back to BLAKE3 page diffing if an arena range was decommitted, reset, or reallocated at the same address.
 
+On Windows WDDM, where the CUDA driver does not support process checkpointing, WinCR intercepts nvcuda.dll on load and routes cuMemAlloc and cuMemAllocPitch into deterministic cuMemAddressReserve and cuMemCreate mappings at 0xC00000000, suballocating small buffers inside 2 MiB slabs so 64 bit device pointers stored in VRAM stay valid across processes. Contexts, PTX and cubin modules, kernel functions, streams, and events use virtualized handles while module device globals are discovered at load time and tracked via cuModuleGetGlobal, and driver internal host allocations stay outside CPU snapshots. Read only weight allocations sealed immutable through ntcr_cuda_seal_immutable reject post seal writes, skip device to host copies during incremental dumps across verified allocation lineages, stream multi gigabyte VRAM snapshots directly to disk, release all VRAM on process exit, and share one physical allocation across forked branches through WIN32_KMT handles.
+
 Images also record kernel object state needed on wakeup: drained IoCompletion packet queues, WaitCompletionPacket bindings, WaitableTimer deadlines and intervals, overlapped file descriptors, Winsock listeners and established TCP sockets (including unread receive data via MSG_PEEK), named and anonymous pipe channels with unread kernel buffers, and shared memory sections.
 
-On restore or branch creation, WinCR spawns suspended processes, maps saved extents as shared PAGE_WRITECOPY views, reconstructs handles and exact numeric socket slots, pairs pipes and restores queued bytes, rewrites child process handles across trees, updates stack cookies via .pdata unwinding, and releases all threads at a shared barrier. External TCP clients connected through the WinCR stream proxy stay open while the backend dies and resumes on a new PID.
+On restore or branch creation, WinCR spawns suspended processes, maps saved extents as shared PAGE_WRITECOPY views, reconstructs handles and exact numeric socket slots, pairs pipes and restores queued bytes, rewrites child process handles across trees, updates stack cookies via .pdata unwinding, restores CUDA contexts and VMM mappings, and releases all threads at a shared barrier. External TCP connections survive backend crashes either through the WinCR stream proxy or directly through the WinCR socket escrow process, which holds a duplicated AFD socket open by registration ID while the server PID is dead so tcpip.sys buffers incoming client frames sent after the checkpoint boundary, then places the socket back onto its original numeric SOCKET slot and swaps its completion port via NtSetInformationFile class 61.
 
-For an already running process started outside WinCR, checkpointing injects a temporary probe DLL that walks all native process heaps without using the target heap, calibrates ucrtbase and msvcrt descriptor tables, drains queued completion packets, and unloads itself once PssCaptureSnapshot completes. On restore or branch creation, the frozen native heaps map at their original virtual addresses as PAGE_WRITECOPY sections while the WinCR runtime intercepts future frees and reallocations and routes new allocations into the tracked arena.
+For an already running CPU process started outside WinCR, checkpointing injects a temporary probe DLL that walks all native process heaps without using the target heap, calibrates ucrtbase and msvcrt descriptor tables, drains queued completion packets, and unloads itself once PssCaptureSnapshot completes. On restore or branch creation, the frozen native heaps map at their original virtual addresses as PAGE_WRITECOPY sections while the WinCR runtime intercepts future frees and reallocations and routes new allocations into the tracked arena.
 
 Under guarded execution, targets run inside a Windows Job Object with user mode detours on file mutation, registry writes, process creation, and outbound socket connections. Policy violations block the calling thread prior to kernel entry, rewind memory and workspace files to the last checkpoint boundary, and save an incident archive for deterministic replay or parallel policy testing.
 
 ## Benchmarks
 
-Measured on Windows 11 x64 with CPython 3.13, Node.js 22.18, and native threaded workloads. Physical memory figures query K32QueryWorkingSetEx and count both private resident pages and the shared PAGE_WRITECOPY section.
+Measured on Windows 11 x64 across CPython 3.13, Node.js 22.18, CUDA Driver API, and native threaded workloads. Host memory figures query K32QueryWorkingSetEx and count both private resident pages and the shared PAGE_WRITECOPY section; GPU memory figures query NVML.
 
 | Workload | Cold / Full Baseline | WinCR | Difference |
 | :--- | :--- | :--- | :--- |
 | 8x CPython 3.13 workers (64 MiB buffer + 100k index) | 3,448 ms (CreateProcess x 8), 795.0 MiB RAM | 286 ms (8 parallel branches), 241.4 MiB net RAM | 12.1x faster, 553.6 MiB RAM saved |
+| 4x CUDA branches (shared 128 MiB weight tensor) | 962.7 MiB VRAM across 4 concurrent PIDs | 578.7 MiB VRAM via shared WIN32_KMT mapping | 384.0 MiB VRAM saved |
 | 512 MiB iterative dump (133,136 pages, 3 delta rounds) | 133,136 pages scanned, 521.5 MiB image, 946 ms | 137 pages scanned at cutover, 2.0 MiB delta, 64 ms (33 ms freeze) | 972x fewer pages scanned, 14.7x faster cutover |
 | Node.js 22 HTTP server (32 MiB V8 state + 80k graph) | 1,574 ms cold boot to first HTTP 200 | 277 ms restore to first HTTP 200 on same port | 5.7x faster startup |
+| Direct TCP crash recovery via socket escrow | Connection reset on TerminateProcess | 79 ms restore onto original SOCKET slot (97 ms to buffered reply) | No dropped bytes or client reconnect |
 | Relaxation solver crash at epoch 15 (32 MiB state) | 1,034 ms restart from epoch 0, 33.6 MiB full image | 237 ms resume from 1.8 MiB dirty page delta | 4.4x faster recovery, 18.3x smaller image |
 
 ## Usage
@@ -64,6 +69,26 @@ Stop-Process -Id $pid_target -Force
 Set-Content .\work\gen_01.go 1
 .\target\release\ntcr.exe restore .\work\delta.ckpt --workspace .\work --strict-fidelity --wait-ms 5000
 .\target\release\ntcr.exe fork .\work\delta.ckpt --branches 4 --workspace .\work --out-dir .\work\forks --wait-ms 5000
+```
+
+Checkpoint and fork a CUDA Driver API workload with shared VRAM weights, or recover an unproxied TCP server across termination via socket escrow:
+
+```powershell
+Set-Content .\work\phase2.go 1
+.\target\release\ntcr.exe launch --cwd .\work --env NTCR_CUDA_WEIGHT_MIB=128 --receipt .\work\gpu.json -- .\target\release\ntcr-cuda-worker.exe .
+$gpu_pid = (Get-Content .\work\gpu.json | ConvertFrom-Json).launch.pid
+while (!(Test-Path .\work\phase2.ready)) { Start-Sleep -Milliseconds 20 }
+.\target\release\ntcr.exe ckpt --pid $gpu_pid --out .\work\gpu_base.ckpt
+Stop-Process -Id $gpu_pid -Force
+Set-Content .\work\finish.go 1
+.\target\release\ntcr.exe fork .\work\gpu_base.ckpt --branches 4 --workspace .\work --out-dir .\work\gpu_forks --wait-ms 15000
+
+Start-Process .\target\release\ntcr.exe -ArgumentList "escrow --ctl-pipe app_escrow"
+.\target\release\ntcr.exe launch --cwd .\work --env NTCR_TCP_ESCROW_PIPE=app_escrow --receipt .\work\tcp.json -- .\target\release\ntcr-tcp-escrow-worker.exe .
+$srv_pid = (Get-Content .\work\tcp.json | ConvertFrom-Json).launch.pid
+.\target\release\ntcr.exe ckpt --pid $srv_pid --out .\work\tcp_srv.ckpt
+Stop-Process -Id $srv_pid -Force
+.\target\release\ntcr.exe restore .\work\tcp_srv.ckpt --workspace .\work --tcp-escrow-pipe app_escrow --strict-fidelity
 ```
 
 Attach to an already running process without the launcher, restore it after termination, and branch from it:
@@ -95,7 +120,7 @@ Syscall rollback, incident replay, and parallel policy branching:
 .\target\release\ntcr.exe guard branch --ckpt .\sessions\...\checkpoints\gen_002.ntcr --worlds worlds.json --workspace .\work --commit-winner
 ```
 
-Run the standalone Python demos:
+Run the standalone Python demos (additional research prototypes live in [experimental/README.md](experimental/README.md)):
 
 ```powershell
 pip install -r demo/requirements.txt
@@ -111,8 +136,6 @@ C:\Python313\python.exe demo\spot_crash_recovery.py
 
 ## Limitations
 
-Targets must run on Windows 10 or 11 x64 and restore on the same host OS build because saved call stacks reference exact system DLL offsets. Attaching to an already running process supports native binaries, FFmpeg, and CPython workloads, while active overlapped IOCP completion bindings, external proxied TCP handoff, hardware MEM_WRITE_WATCH dirty tracking on the first dump, and syscall rollback require starting the target under the WinCR launcher or guard supervisor.
+Targets must run on Windows 10 or 11 x64 and restore on the same host OS build and WinCR image v4 format because saved call stacks reference exact system DLL offsets. Restored and launched child processes spawn with Control Flow Guard and hardware CET shadow stacks disabled so saved user mode call stacks and thread contexts can resume. Attaching to an already running process supports native CPU binaries, FFmpeg, and CPython workloads, while CUDA checkpointing, active overlapped IOCP completion bindings, external TCP escrow or proxy handoff, hardware MEM_WRITE_WATCH dirty tracking on the first dump, and syscall rollback require starting the target under the WinCR launcher or guard supervisor.
 
-WinCR reconstructs listening sockets, loopback TCP sockets within a process or tree, and external client TCP sessions routed through the WinCR stream proxy (with a 16 MiB outage buffer per session). Direct external TCP connections without the proxy cannot have kernel TCP sequence numbers synthesized from user mode, and Windows Tp thread pool callbacks are not captured.
-
-Desktop GUI handles (win32k.sys window handles) and DirectX GPU contexts (dxgkrnl.sys) cannot be reconstructed from user mode. Guarded rollback is built for fault recovery and policy isolation of cooperative workloads; untrusted code that unhooks user mode detours or executes raw syscall instructions requires a VM boundary.
+CUDA checkpointing targets a single VMM capable NVIDIA GPU via cuMemAlloc and cuMemAllocPitch, PTX and cubin modules, device globals, streams, and events, and fails closed if a target uses unified managed memory, stream ordered pools, pinned host memory registrations, host stream callbacks, or instantiated CUDA graphs. Direct TCP socket escrow preserves base Winsock AFD sockets checkpointed at a quiesced protocol boundary; bytes consumed and acknowledged after a checkpoint prior to a crash require application level idempotency, and layered Winsock service providers are not supported. DirectX graphics contexts (dxgkrnl.sys) and Windows Tp thread pool callbacks are not captured in core WinCR, while Win32 GUI window reconstruction and base shifted DLL stack relocation live in the experimental workspace. Guarded rollback is built for fault recovery and policy isolation of cooperative workloads; untrusted code that unhooks user mode detours or executes raw syscall instructions requires a VM boundary.

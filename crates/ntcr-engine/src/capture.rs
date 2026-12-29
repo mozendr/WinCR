@@ -5,18 +5,19 @@ use crate::handles::{
 use crate::locate_probe_dll;
 use anyhow::{bail, Context, Result};
 use ntcr_format::{
-    align_up_4k, in_any_app_arena, in_runtime_private, load_and_verify, read_section_bytes,
-    BootstrapHeapChunk, CowExtentInput, CrtFdRecord, DirtyPageInput, GuardSpanMeta, ImageBuilder,
-    ImageManifest, IncrementalParentRef, IocpAssociationRecord, ModuleRecord, ModuleTier,
-    PendingAcceptExRecord, PendingWsaRecvRecord, PrivateAllocationInput, PrivateSpanInput,
-    ProcessTreeManifest, QueuedIocpPacketRecord, StaticTlsEntry, SubPageProtection, ThreadRecord,
-    TreeNodeEntry, WaitCompletionPacketRecord, ALLOC_GRANULARITY, HEAP_ARENA_BASE, HEAP_ARENA_END,
-    IMAGE_VERSION, PAGE_SIZE, RUNTIME_PRIVATE_BASE, RUNTIME_PRIVATE_END,
+    align_up_4k, in_any_app_arena, in_cuda_vmm_arena, in_runtime_private, load_and_verify,
+    read_section_bytes, BootstrapHeapChunk, CowExtentInput, CrtFdRecord, DirtyPageInput,
+    GpuCheckpointInput, GuardSpanMeta, ImageBuilder, ImageManifest, IncrementalParentRef,
+    IocpAssociationRecord, ModuleRecord, ModuleTier, PendingAcceptExRecord, PendingWsaRecvRecord,
+    PrivateAllocationInput, PrivateSpanInput, ProcessTreeManifest, QueuedIocpPacketRecord,
+    StaticTlsEntry, SubPageProtection, ThreadRecord, TreeNodeEntry, WaitCompletionPacketRecord,
+    ALLOC_GRANULARITY, HEAP_ARENA_BASE, HEAP_ARENA_END, IMAGE_VERSION, PAGE_SIZE,
+    RUNTIME_PRIVATE_BASE, RUNTIME_PRIVATE_END,
 };
 use ntcr_ipc::{
     decode_frame, encode_frame, ControlRequest, ControlResponse, LateAttachProbeInput,
-    LateAttachProbeReport, ProbeCrtLayout, ProbeShmHeader, RuntimeStateSnapshot,
-    PROBE_HEADER_BYTES, PROBE_MAX_SLABS, PROBE_SHM_MAGIC,
+    LateAttachProbeReport, ParentGpuExtentHint, ParentGpuHintsEnvelope, ProbeCrtLayout,
+    ProbeShmHeader, RuntimeStateSnapshot, PROBE_HEADER_BYTES, PROBE_MAX_SLABS, PROBE_SHM_MAGIC,
 };
 use ntcr_sys::{
     capture_thread_ymm_high, csprng_u64_nonzero, inspect_remote_pe, query_os_version,
@@ -126,6 +127,14 @@ pub struct CheckpointReceipt {
     pub incremental: bool,
     pub write_watch_accelerated: bool,
     pub runtime_instrumented: bool,
+    #[serde(default)]
+    pub has_cuda_gpu: bool,
+    #[serde(default)]
+    pub gpu_extents: usize,
+    #[serde(default)]
+    pub gpu_dtoh_bytes: u64,
+    #[serde(default)]
+    pub gpu_immutable_skipped_bytes: u64,
     pub suspend_freeze_us: u64,
     pub cooperative_pause_us: u64,
     pub total_capture_ms: u64,
@@ -255,7 +264,20 @@ fn classify_module_tier(full_path: &str, basename_lower: &str, is_first: bool) -
             | "vcruntime140_1.dll"
             | "msvcp140.dll"
             | "windhawk.dll"
-    ) {
+            | "nvcuda.dll"
+            | "nvcuda64.dll"
+            | "nvml.dll"
+            | "nvapi64.dll"
+            | "nvcudart_hybrid64.dll"
+    ) || basename_lower.starts_with("cudart64_")
+        || basename_lower.starts_with("cublas")
+        || basename_lower.starts_with("cudnn")
+        || basename_lower.starts_with("nvrtc")
+        || basename_lower.starts_with("cufft")
+        || basename_lower.starts_with("curand")
+        || basename_lower.starts_with("cusolver")
+        || basename_lower.starts_with("cusparse")
+    {
         return ModuleTier::Substrate;
     }
     let lower_full = full_path.to_ascii_lowercase().replace('/', "\\");
@@ -263,6 +285,8 @@ fn classify_module_tier(full_path: &str, basename_lower: &str, is_first: bool) -
         || lower_full.contains(r":\windows\")
         || lower_full.contains(r"\windhawk\")
         || lower_full.contains(r"\windows defender\")
+        || lower_full.contains(r"\nvidia corporation\")
+        || lower_full.contains(r"\driverstore\filerepository\")
     {
         return ModuleTier::Substrate;
     }
@@ -1043,6 +1067,58 @@ fn read_crt_fds_from_clone(
     out
 }
 
+struct TempFileCleanupGuard(Option<PathBuf>);
+
+impl Drop for TempFileCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn stage_parent_gpu_hints_file(
+    target_pid: u32,
+    parent_image_path: Option<&Path>,
+) -> Result<(Option<String>, TempFileCleanupGuard)> {
+    let Some(pp) = parent_image_path else {
+        return Ok((None, TempFileCleanupGuard(None)));
+    };
+    let parent_img = load_and_verify(pp, false)?;
+    let Some(ref gs) = parent_img.metadata.gpu_state else {
+        return Ok((None, TempFileCleanupGuard(None)));
+    };
+    let env = ParentGpuHintsEnvelope {
+        session_lineage_id: gs.session_lineage_id,
+        extents: gs
+            .extents
+            .iter()
+            .map(|ext| ParentGpuExtentHint {
+                extent_id: ext.extent_id,
+                dptr: ext.dptr,
+                size: ext.size,
+                immutable_sealed: ext.immutable_sealed,
+                lineage_id: ext.lineage_id,
+                chunk_digests: ext.chunks.iter().map(|c| c.blake3).collect(),
+            })
+            .collect(),
+    };
+    let raw = bincode::serialize(&env).context("serializing ParentGpuHintsEnvelope")?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "ntcr_gpu_hints_{}_{}_{}.bin",
+        std::process::id(),
+        target_pid,
+        nonce
+    ));
+    fs::write(&path, &raw)?;
+    let s = path.display().to_string();
+    Ok((Some(s), TempFileCleanupGuard(Some(path))))
+}
+
 pub fn checkpoint_process(
     pid: u32,
     out_path: &Path,
@@ -1067,10 +1143,14 @@ where
     let _pid_lock = PidCheckpointGuard::acquire(&[pid])?;
     let t_total = Instant::now();
     let t_coop = Instant::now();
+    let (parent_gpu_hints_file, _hints_guard) =
+        stage_parent_gpu_hints_file(pid, parent_image_path)?;
     let runtime_state = match query_control_pipe_checked(
         pid,
         &ControlRequest::PrepareCheckpoint {
             quiesce_workers: true,
+            parent_gpu_hints: Vec::new(),
+            parent_gpu_hints_file,
         },
     ) {
         Ok(Some(ControlResponse::Prepared(st))) | Ok(Some(ControlResponse::State(st))) => Some(st),
@@ -1119,10 +1199,14 @@ fn checkpoint_process_with_pre_suspended(
     let runtime_state: Option<RuntimeStateSnapshot> = if already_suspended {
         None
     } else {
+        let (parent_gpu_hints_file, _hints_guard) =
+            stage_parent_gpu_hints_file(pid, parent_image_path)?;
         match query_control_pipe_checked(
             pid,
             &ControlRequest::PrepareCheckpoint {
                 quiesce_workers: true,
+                parent_gpu_hints: Vec::new(),
+                parent_gpu_hints_file,
             },
         ) {
             Ok(Some(ControlResponse::Prepared(st))) | Ok(Some(ControlResponse::State(st))) => {
@@ -1311,6 +1395,62 @@ fn checkpoint_process_inner_hooks_ext(
     let console_state = handle_out.console_state;
     let raw_modules = walk_remote_peb_modules(h_proc.0)?;
 
+    if let Some(st) = runtime_state {
+        if let Some(ref reason) = st.gpu_unsupported_reason {
+            bail!("CUDA checkpoint blocked (fail-closed): {reason}");
+        }
+    } else if raw_modules.iter().any(|rm| {
+        rm.full_path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&rm.full_path)
+            .eq_ignore_ascii_case("nvcuda.dll")
+    }) {
+        bail!(
+            "late-attach checkpointing of an already-running CUDA process is unsupported; launch CUDA workloads under WinCR launch"
+        );
+    }
+
+    let mut claimed_gpu_payload_guard = TempFileCleanupGuard(None);
+    let preloaded_gpu_checkpoint: Option<GpuCheckpointInput> = if let Some(st) = runtime_state {
+        if let Some(ref stage_file) = st.gpu_staged_file {
+            let raw = fs::read(stage_file)
+                .with_context(|| format!("reading staged GPU snapshot {stage_file}"))?;
+            let _ = fs::remove_file(stage_file);
+            if let Some(ref pfile_str) = st.gpu_staged_payload_file {
+                let state: ntcr_format::GpuCheckpointState =
+                    bincode::deserialize(&raw).context("deserializing staged GPU state")?;
+                let nonce = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let claimed = std::env::temp_dir().join(format!(
+                    "ntcr_gpu_claimed_{}_{}_{}.bin",
+                    std::process::id(),
+                    pid,
+                    nonce
+                ));
+                fs::rename(pfile_str, &claimed).or_else(|_| {
+                    fs::copy(pfile_str, &claimed)?;
+                    let _ = fs::remove_file(pfile_str);
+                    Ok::<(), std::io::Error>(())
+                })?;
+                claimed_gpu_payload_guard.0 = Some(claimed.clone());
+                Some(GpuCheckpointInput {
+                    state,
+                    payload_blob: Vec::new(),
+                    payload_file: Some(claimed),
+                })
+            } else {
+                Some(bincode::deserialize(&raw).context("deserializing staged GPU snapshot")?)
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let pss_flags = PSS_CAPTURE_FLAGS(
         PSS_CAPTURE_VA_CLONE.0
             | PSS_CAPTURE_VA_SPACE.0
@@ -1476,6 +1616,8 @@ fn checkpoint_process_inner_hooks_ext(
         ) = capture_va_from_clone(
             clone_handle,
             peb_addr,
+            saved_process_heap,
+            preloaded_gpu_checkpoint.is_some(),
             &threads,
             &excluded_stack_bases,
             &modules,
@@ -1484,6 +1626,7 @@ fn checkpoint_process_inner_hooks_ext(
             probe_ctx_owned.as_ref(),
             &shared_section_views,
             parent_image_path,
+            out_path,
             &frozen_write_watch,
         )?;
 
@@ -1685,6 +1828,21 @@ fn checkpoint_process_inner_hooks_ext(
             }
         }
 
+        let gpu_checkpoint = preloaded_gpu_checkpoint;
+        let has_cuda_gpu = gpu_checkpoint.is_some();
+        let gpu_extents = gpu_checkpoint
+            .as_ref()
+            .map(|g| g.state.extents.len())
+            .unwrap_or(0);
+        let gpu_dtoh_bytes = gpu_checkpoint
+            .as_ref()
+            .map(|g| g.state.dtoh_bytes_transferred)
+            .unwrap_or(0);
+        let gpu_immutable_skipped_bytes = gpu_checkpoint
+            .as_ref()
+            .map(|g| g.state.immutable_bytes_skipped_dtoh)
+            .unwrap_or(0);
+
         let builder = ImageBuilder {
             manifest,
             modules,
@@ -1709,6 +1867,7 @@ fn checkpoint_process_inner_hooks_ext(
             frozen_heap_ranges,
             crt_fds,
             late_attach_warnings,
+            gpu_checkpoint,
             tree_manifest: None,
         };
 
@@ -1740,6 +1899,10 @@ fn checkpoint_process_inner_hooks_ext(
             incremental: is_inc,
             write_watch_accelerated,
             runtime_instrumented: runtime_state.is_some(),
+            has_cuda_gpu,
+            gpu_extents,
+            gpu_dtoh_bytes,
+            gpu_immutable_skipped_bytes,
             suspend_freeze_us,
             cooperative_pause_us,
             total_capture_ms,
@@ -1747,6 +1910,7 @@ fn checkpoint_process_inner_hooks_ext(
     })();
 
     drop(suspend_opt);
+    drop(claimed_gpu_payload_guard);
     ctl_guard.disarm_now();
     unsafe {
         let _ = PssFreeSnapshot(GetCurrentProcess(), snap);
@@ -1994,15 +2158,28 @@ fn walk_pss_threads(
     Ok((out, excluded_stacks))
 }
 
+fn canonical_or_abs_capture_path(p: &Path) -> PathBuf {
+    if let Ok(c) = fs::canonicalize(p) {
+        return c;
+    }
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(p)
+    }
+}
+
 fn load_parent_ancestry(
     leaf_parent: &Path,
 ) -> Result<Vec<(PathBuf, ntcr_format::VerifiedImage)>> {
     let mut chain: Vec<(PathBuf, ntcr_format::VerifiedImage)> = Vec::new();
-    let mut cur = leaf_parent.to_path_buf();
+    let mut cur = canonical_or_abs_capture_path(leaf_parent);
     let mut expected_id: Option<[u8; 32]> = None;
     let mut reached_root = false;
 
-    for _ in 0..64 {
+    for _ in 0..63 {
         let img = load_and_verify(&cur, false)?;
         if let Some(exp) = expected_id {
             if img.header.image_id != exp {
@@ -2019,17 +2196,18 @@ fn load_parent_ancestry(
         chain.push((cur.clone(), img));
         if let Some(pref) = next_opt {
             expected_id = Some(pref.parent_image_id);
-            cur = cur
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(&pref.parent_file_name);
+            cur = canonical_or_abs_capture_path(
+                &cur.parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(&pref.parent_file_name),
+            );
         } else {
             reached_root = true;
             break;
         }
     }
     if !reached_root {
-        bail!("incremental ancestor chain exceeded maximum depth of 64");
+        bail!("incremental ancestor chain exceeded maximum depth of 64 images");
     }
     chain.reverse();
     Ok(chain)
@@ -2092,6 +2270,8 @@ fn apply_protection_update_to_extents(
 fn capture_va_from_clone(
     clone: HANDLE,
     peb_addr: u64,
+    saved_process_heap: u64,
+    has_cuda_gpu: bool,
     threads: &[ThreadRecord],
     excluded_stack_bases: &[u64],
     modules: &[ModuleRecord],
@@ -2100,6 +2280,7 @@ fn capture_va_from_clone(
     probe_ctx: Option<&LateAttachProbeContext>,
     shared_section_views: &[ntcr_format::SharedSectionViewRecord],
     parent_path: Option<&Path>,
+    out_path: &Path,
     frozen_write_watch: &HashMap<(u64, u64), Vec<u64>>,
 ) -> Result<(
     Vec<CowExtentInput>,
@@ -2122,14 +2303,31 @@ fn capture_va_from_clone(
 
     if let Some(pp) = parent_path {
         let ancestry = load_parent_ancestry(pp)?;
+        let out_abs = canonical_or_abs_capture_path(out_path);
+        for (anc_p, _) in &ancestry {
+            if canonical_or_abs_capture_path(anc_p) == out_abs {
+                bail!(
+                    "output checkpoint path {} cannot overwrite ancestor image {}",
+                    out_path.display(),
+                    anc_p.display()
+                );
+            }
+        }
         if let Some((last_path, last_img)) = ancestry.last() {
-            inc_ref = Some(IncrementalParentRef {
-                parent_image_id: last_img.header.image_id,
-                parent_file_name: last_path
+            let last_abs = canonical_or_abs_capture_path(last_path);
+            let same_dir = last_abs.parent() == out_abs.parent();
+            let parent_ref_str = if same_dir {
+                last_abs
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("parent.ntcr")
-                    .to_string(),
+                    .to_string()
+            } else {
+                last_abs.display().to_string()
+            };
+            inc_ref = Some(IncrementalParentRef {
+                parent_image_id: last_img.header.image_id,
+                parent_file_name: parent_ref_str,
             });
             let parent_ep = last_img.metadata.manifest.write_watch_epoch;
             let cur_ep = runtime_state.map(|s| s.write_watch_epoch).unwrap_or(0);
@@ -2300,6 +2498,14 @@ fn capture_va_from_clone(
         }
         if let Some(st) = runtime_state {
             if in_runtime_private(base) {
+                continue;
+            }
+            let alloc_base_u64 = mbi.AllocationBase as u64;
+            if has_cuda_gpu
+                && in_cuda_vmm_arena(base)
+                && alloc_base_u64 != saved_process_heap
+                && !thread_stack_bases.contains(&alloc_base_u64)
+            {
                 continue;
             }
             if st
@@ -2520,20 +2726,24 @@ fn capture_va_from_clone(
                                     )
                                 }
                                 .is_ok();
-                                if r_ok && read == PAGE_SIZE as usize {
-                                    pages_scanned += 1;
-                                    let rel = pva - alloc_base;
-                                    let prot = sub_prots
-                                        .iter()
-                                        .find(|sp| rel >= sp.offset && rel < sp.offset + sp.size)
-                                        .map(|sp| sp.protect)
-                                        .unwrap_or(PAGE_READWRITE.0);
-                                    dirty_pages.push(DirtyPageInput {
-                                        page_va: pva,
-                                        protect: prot,
-                                        bytes: page_buf,
-                                    });
+                                if !r_ok || read != PAGE_SIZE as usize {
+                                    bail!(
+                                        "ReadProcessMemory failed on dirty write-watch page 0x{:x} (read={read})",
+                                        pva
+                                    );
                                 }
+                                pages_scanned += 1;
+                                let rel = pva - alloc_base;
+                                let prot = sub_prots
+                                    .iter()
+                                    .find(|sp| rel >= sp.offset && rel < sp.offset + sp.size)
+                                    .map(|sp| sp.protect)
+                                    .unwrap_or(PAGE_READWRITE.0);
+                                dirty_pages.push(DirtyPageInput {
+                                    page_va: pva,
+                                    protect: prot,
+                                    bytes: page_buf,
+                                });
                             }
                             continue;
                         }
@@ -2542,7 +2752,6 @@ fn capture_va_from_clone(
             }
 
             let mut full_bytes = vec![0u8; aligned_total as usize];
-            let mut ok_all = true;
 
             for r in &regions {
                 let off = (r.BaseAddress as u64 - alloc_base) as usize;
@@ -2558,14 +2767,13 @@ fn capture_va_from_clone(
                     )
                 }
                 .is_ok();
-                if !r_ok || read == 0 {
-                    ok_all = false;
-                    break;
+                if !r_ok || read != len {
+                    bail!(
+                        "ReadProcessMemory failed on arena extent 0x{:x} region 0x{:x} (read={read}, expected={len})",
+                        alloc_base,
+                        r.BaseAddress as u64
+                    );
                 }
-            }
-
-            if !ok_all {
-                continue;
             }
             pages_scanned += full_bytes.len() / (PAGE_SIZE as usize);
 
@@ -2881,6 +3089,8 @@ pub fn checkpoint_tree(root_pid: u32, out_dir: &Path) -> Result<Vec<CheckpointRe
             pid,
             &ControlRequest::PrepareCheckpoint {
                 quiesce_workers: true,
+                parent_gpu_hints: Vec::new(),
+                parent_gpu_hints_file: None,
             },
         ) {
             Ok(Some(ControlResponse::Prepared(st))) | Ok(Some(ControlResponse::State(st))) => {

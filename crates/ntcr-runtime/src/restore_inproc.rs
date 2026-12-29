@@ -8,14 +8,14 @@ use crate::control::start_control_server;
 use crate::guard_hooks::{reinit_guard_post_restore, WsConnectFn, ORIG_WS_CONNECT};
 use crate::install_runtime_core;
 use crate::iocp::{
-    clear_tid_remaps, rearm_wsa_recv_after_restore, register_tid_remap,
+    clear_tid_remaps, mark_socket_escrow_adopted, rearm_wsa_recv_after_restore, register_tid_remap,
     rehydrate_iocp_and_sockets, seed_socket_recv_prefetch, store_orig_accept_ex, AcceptExFn,
     NtAssociateWaitCompletionPacketFn, NtCreateWaitCompletionPacketFn, WsaBuf, WsaIoctlFn,
-    WsaSocketWFn, WsBindFn, WsClosesocketFn, WsGetpeernameFn, WsGetsocknameFn, WsIoctlsocketFn,
-    WsListenFn, WsRecvFn, WsSendFn, WsSetsockoptFn, FN_GETPEERNAME, FN_GETSOCKNAME, FN_WS_SEND,
-    ORIG_ACCEPT_EX, ORIG_NT_ASSOC_WAIT_PACKET, ORIG_NT_CREATE_WAIT_PACKET, ORIG_WSA_IOCTL,
-    ORIG_WSA_SOCKET_W, ORIG_WS_BIND, ORIG_WS_CLOSESOCKET, ORIG_WS_IOCTLSOCKET, ORIG_WS_LISTEN,
-    ORIG_WS_RECV, ORIG_WS_SETSOCKOPT,
+    WsaProtocolInfoWRaw, WsaSocketWFn, WsBindFn, WsClosesocketFn, WsGetpeernameFn, WsGetsocknameFn,
+    WsIoctlsocketFn, WsListenFn, WsRecvFn, WsSendFn, WsSetsockoptFn, FN_GETPEERNAME,
+    FN_GETSOCKNAME, FN_WS_SEND, ORIG_ACCEPT_EX, ORIG_NT_ASSOC_WAIT_PACKET,
+    ORIG_NT_CREATE_WAIT_PACKET, ORIG_WSA_IOCTL, ORIG_WSA_SOCKET_W, ORIG_WS_BIND,
+    ORIG_WS_CLOSESOCKET, ORIG_WS_IOCTLSOCKET, ORIG_WS_LISTEN, ORIG_WS_RECV, ORIG_WS_SETSOCKOPT,
 };
 use crate::ledger::{
     register_restored_sync_objects, register_restored_worker_tid, CreateThreadFn,
@@ -477,11 +477,18 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
             restored_va_ranges.push((ebase, ebase + esz));
         }
     }
-    for pa in &leaf_img.metadata.private_allocations {
-        if !pa.is_image_data {
-            all_restored_mem_ranges.push((pa.allocation_base, pa.allocation_base + pa.reserve_size));
-            if !runtime_instrumented || pa.allocation_base != saved_proc_heap {
-                restored_va_ranges.push((pa.allocation_base, pa.allocation_base + pa.reserve_size));
+    for (_, img) in &chain {
+        for pa in &img.metadata.private_allocations {
+            if !pa.is_image_data {
+                let rng = (pa.allocation_base, pa.allocation_base + pa.reserve_size);
+                if !all_restored_mem_ranges.contains(&rng) {
+                    all_restored_mem_ranges.push(rng);
+                }
+                if (!runtime_instrumented || pa.allocation_base != saved_proc_heap)
+                    && !restored_va_ranges.contains(&rng)
+                {
+                    restored_va_ranges.push(rng);
+                }
             }
         }
     }
@@ -552,6 +559,7 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
     if !rebased_mods.is_empty() {
         register_rebased_modules(&rebased_mods);
         relocate_restored_memory_ranges(&all_restored_mem_ranges, &rebased_mods);
+        relocate_restored_memory_ranges(&stack_ranges, &rebased_mods);
     }
     if !agent_rt_rebase.is_empty() {
         relocate_restored_memory_ranges(&stack_ranges, &agent_rt_rebase);
@@ -810,11 +818,75 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         }
     }
 
+    let (shared_gpu_specs, shared_gpu_reloc_err) =
+        match crate::cuda::relocate_shared_gpu_nt_handles_above_watermark(
+            max_pinned_slot,
+            &mut local_spacers,
+        ) {
+            Ok(specs) => (specs, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+
+    let mut tcp_directives: Vec<TcpReconnectDirective> = tcp_reconnect_env
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    for dir in &mut tcp_directives {
+        if let TcpReconnectAction::AdoptEscrowedProtocolInfo {
+            ref mut proto_info_bytes,
+        } = dir.action
+        {
+            if proto_info_bytes.len() == std::mem::size_of::<WsaProtocolInfoWRaw>() {
+                let mut pinfo: WsaProtocolInfoWRaw =
+                    std::ptr::read_unaligned(proto_info_bytes.as_ptr() as *const WsaProtocolInfoWRaw);
+                let orig_res = pinfo.provider_reserved as u64;
+                if orig_res != 0 && orig_res != dir.socket_handle && orig_res <= max_pinned_slot {
+                    let mut relocated = 0u64;
+                    for _ in 0..512 {
+                        let mut dup = HANDLE::default();
+                        let ok = DuplicateHandle(
+                            GetCurrentProcess(),
+                            HANDLE(orig_res as usize as *mut c_void),
+                            GetCurrentProcess(),
+                            &mut dup,
+                            0,
+                            false,
+                            DUPLICATE_SAME_ACCESS,
+                        )
+                        .is_ok();
+                        if !ok || dup.is_invalid() {
+                            break;
+                        }
+                        let dval = dup.0 as u64;
+                        if dval > max_pinned_slot {
+                            relocated = dval;
+                            break;
+                        }
+                        local_spacers.push(dup);
+                    }
+                    if relocated != 0 {
+                        let _ = CloseHandle(HANDLE(orig_res as usize as *mut c_void));
+                        pinfo.provider_reserved = relocated as u32;
+                        let new_bytes = std::slice::from_raw_parts(
+                            &pinfo as *const WsaProtocolInfoWRaw as *const u8,
+                            std::mem::size_of::<WsaProtocolInfoWRaw>(),
+                        );
+                        proto_info_bytes.copy_from_slice(new_bytes);
+                    }
+                }
+            }
+        }
+    }
+
     let strict_fidelity = strict_fidelity_env
         .as_deref()
         .map(|v| v == "1")
         .unwrap_or(false);
     let mut inproc_report = InprocFidelityReport::default();
+    if let Some(err) = shared_gpu_reloc_err {
+        inproc_report.gpu_restore_error = Some(err);
+    }
     let mut actual_sockaddrs: HashMap<u64, Vec<u8>> = HashMap::new();
 
     let worker_handle_map: HashMap<u32, *mut c_void> =
@@ -881,11 +953,6 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
 
     let mut socket_spacers: Vec<usize> = Vec::new();
     let mut actual_peernames: HashMap<u64, Vec<u8>> = HashMap::new();
-    let tcp_directives: Vec<TcpReconnectDirective> = tcp_reconnect_env
-        .as_ref()
-        .and_then(|p| std::fs::read(p).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
     reconstruct_pinned_winsock_sockets(
         &leaf_img,
         &mut local_spacers,
@@ -1000,6 +1067,17 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         &actual_sockaddrs,
         &actual_peernames,
     );
+    if inproc_report.gpu_restore_error.is_none() {
+        match crate::cuda::rehydrate_cuda_state_inproc(&chain, &shared_gpu_specs) {
+            Ok((imp_extents, imp_bytes)) => {
+                inproc_report.gpu_shared_imported_extents = imp_extents;
+                inproc_report.gpu_shared_imported_bytes = imp_bytes;
+            }
+            Err(gpu_err) => {
+                inproc_report.gpu_restore_error = Some(gpu_err);
+            }
+        }
+    }
     if tree_thaw_ev_handle.is_none() {
         start_control_server();
     }
@@ -1014,8 +1092,9 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         || !inproc_report.socket_ephemeral_fallbacks.is_empty()
         || !inproc_report.wait_packets_failed.is_empty()
         || !inproc_report.iocp_associations_failed.is_empty()
-        || inproc_report.iocp_packets_failed > 0;
-    if strict_fidelity && has_inproc_failures {
+        || inproc_report.iocp_packets_failed > 0
+        || inproc_report.gpu_restore_error.is_some();
+    if (strict_fidelity && has_inproc_failures) || inproc_report.gpu_restore_error.is_some() {
         if let Some(ev) = ready_ev_handle {
             let _ = CloseHandle(ev);
         }
@@ -1585,9 +1664,124 @@ unsafe fn apply_thread_teb_and_tls(
     }
 }
 
+fn pe_rva_to_file_off_local(pe: &[u8], rva: u32) -> Option<usize> {
+    if pe.len() < 64 || u16::from_le_bytes([pe[0], pe[1]]) != 0x5A4D {
+        return None;
+    }
+    let lfanew = u32::from_le_bytes([pe[0x3C], pe[0x3D], pe[0x3E], pe[0x3F]]) as usize;
+    if lfanew == 0 || lfanew + 24 > pe.len() {
+        return None;
+    }
+    if u32::from_le_bytes([pe[lfanew], pe[lfanew + 1], pe[lfanew + 2], pe[lfanew + 3]])
+        != 0x0000_4550
+    {
+        return None;
+    }
+    let num_sec = u16::from_le_bytes([pe[lfanew + 6], pe[lfanew + 7]]) as usize;
+    let opt_sz = u16::from_le_bytes([pe[lfanew + 20], pe[lfanew + 21]]) as usize;
+    let sec_base = lfanew + 24 + opt_sz;
+    if num_sec == 0 || num_sec > 96 || sec_base + num_sec * 40 > pe.len() {
+        return None;
+    }
+    for i in 0..num_sec {
+        let s = &pe[sec_base + i * 40..sec_base + (i + 1) * 40];
+        let vsz = u32::from_le_bytes([s[8], s[9], s[10], s[11]]);
+        let va = u32::from_le_bytes([s[12], s[13], s[14], s[15]]);
+        let rsz = u32::from_le_bytes([s[16], s[17], s[18], s[19]]);
+        let raw_ptr = u32::from_le_bytes([s[20], s[21], s[22], s[23]]);
+        let span = vsz.max(rsz);
+        if rva >= va && rva < va.saturating_add(span) {
+            let foff = (raw_ptr as usize).saturating_add((rva - va) as usize);
+            if foff < pe.len() {
+                return Some(foff);
+            }
+        }
+    }
+    None
+}
+
+fn read_pe_direct_imports_local(path: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(pe) = std::fs::read(path) else {
+        return out;
+    };
+    if pe.len() < 64 || u16::from_le_bytes([pe[0], pe[1]]) != 0x5A4D {
+        return out;
+    }
+    let lfanew = u32::from_le_bytes([pe[0x3C], pe[0x3D], pe[0x3E], pe[0x3F]]) as usize;
+    let opt = lfanew + 24;
+    if opt + 128 > pe.len() || u16::from_le_bytes([pe[opt], pe[opt + 1]]) != 0x20B {
+        return out;
+    }
+    let num_rvas = u32::from_le_bytes([pe[opt + 108], pe[opt + 109], pe[opt + 110], pe[opt + 111]]);
+    if num_rvas < 2 {
+        return out;
+    }
+    let imp_rva = u32::from_le_bytes([pe[opt + 120], pe[opt + 121], pe[opt + 122], pe[opt + 123]]);
+    let imp_sz = u32::from_le_bytes([pe[opt + 124], pe[opt + 125], pe[opt + 126], pe[opt + 127]]);
+    if imp_rva == 0 || imp_sz < 20 {
+        return out;
+    }
+    let Some(mut desc_off) = pe_rva_to_file_off_local(&pe, imp_rva) else {
+        return out;
+    };
+    for _ in 0..512 {
+        if desc_off + 20 > pe.len() {
+            break;
+        }
+        let name_rva = u32::from_le_bytes([
+            pe[desc_off + 12],
+            pe[desc_off + 13],
+            pe[desc_off + 14],
+            pe[desc_off + 15],
+        ]);
+        if name_rva == 0 {
+            break;
+        }
+        if let Some(noff) = pe_rva_to_file_off_local(&pe, name_rva) {
+            let mut end = noff;
+            while end < pe.len() && end - noff < 260 && pe[end] != 0 {
+                end += 1;
+            }
+            if end > noff {
+                if let Ok(s) = std::str::from_utf8(&pe[noff..end]) {
+                    out.push(s.to_ascii_lowercase());
+                }
+            }
+        }
+        desc_off += 20;
+    }
+    out
+}
+
+unsafe fn release_module_placeholder_if_reserved(base: u64) {
+    if base == 0 {
+        return;
+    }
+    let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+    if VirtualQuery(
+        Some(base as usize as *const c_void),
+        &mut mbi,
+        std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+    ) != 0
+        && mbi.State == MEM_RESERVE
+        && mbi.Type == MEM_PRIVATE
+        && (mbi.AllocationBase as u64) == base
+    {
+        let _ = VirtualFree(base as usize as *mut c_void, 0, MEM_RELEASE);
+    }
+}
+
 unsafe fn preload_missing_app_modules(img: &VerifiedImage) {
+    struct PendingAppModule {
+        base: u64,
+        basename_lower: String,
+        wide: Vec<u16>,
+        direct_imports: Vec<String>,
+    }
+
     let existing = walk_remote_peb_modules(GetCurrentProcess()).unwrap_or_default();
-    let mut to_load: Vec<Vec<u16>> = Vec::new();
+    let mut to_load: Vec<PendingAppModule> = Vec::new();
     for m in &img.metadata.modules {
         if m.tier != ModuleTier::RuntimeOrApp {
             continue;
@@ -1604,35 +1798,96 @@ unsafe fn preload_missing_app_modules(img: &VerifiedImage) {
                 .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
-            to_load.push(wide);
+            let direct_imports = read_pe_direct_imports_local(&m.full_path);
+            to_load.push(PendingAppModule {
+                base: m.base,
+                basename_lower: m.basename_lower.clone(),
+                wide,
+                direct_imports,
+            });
+        } else {
+            release_module_placeholder_if_reserved(m.base);
         }
+    }
+
+    let n = to_load.len();
+    let mut dep_indices: Vec<Vec<usize>> = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut deps = Vec::new();
+        for imp in &to_load[i].direct_imports {
+            if let Some(j) = to_load
+                .iter()
+                .position(|cand| cand.basename_lower == *imp)
+            {
+                if j != i && !deps.contains(&j) {
+                    deps.push(j);
+                }
+            }
+        }
+        dep_indices.push(deps);
+    }
+
+    let mut done = vec![false; n];
+    for _ in 0..n {
+        let next_opt = (0..n).find(|&i| !done[i] && dep_indices[i].iter().all(|&d| done[d]));
+        let idx = match next_opt {
+            Some(k) => k,
+            None => {
+                let Some(first_rem) = (0..n).find(|&i| !done[i]) else {
+                    break;
+                };
+                let mut stack = vec![first_rem];
+                let mut visited = vec![false; n];
+                while let Some(cur) = stack.pop() {
+                    if visited[cur] {
+                        continue;
+                    }
+                    visited[cur] = true;
+                    release_module_placeholder_if_reserved(to_load[cur].base);
+                    for &d in &dep_indices[cur] {
+                        if !done[d] && !visited[d] {
+                            stack.push(d);
+                        }
+                    }
+                }
+                first_rem
+            }
+        };
+
+        release_module_placeholder_if_reserved(to_load[idx].base);
+        let mut loaded = LoadLibraryExW(
+            PCWSTR(to_load[idx].wide.as_ptr()),
+            None,
+            LOAD_LIBRARY_FLAGS(0x0000_1100),
+        )
+        .is_ok()
+            || LoadLibraryW(PCWSTR(to_load[idx].wide.as_ptr())).is_ok();
+        if !loaded {
+            for item in &to_load {
+                release_module_placeholder_if_reserved(item.base);
+            }
+            for _ in 0..5 {
+                if LoadLibraryExW(
+                    PCWSTR(to_load[idx].wide.as_ptr()),
+                    None,
+                    LOAD_LIBRARY_FLAGS(0x0000_1100),
+                )
+                .is_ok()
+                    || LoadLibraryW(PCWSTR(to_load[idx].wide.as_ptr())).is_ok()
+                {
+                    loaded = true;
+                    break;
+                }
+                Sleep(2);
+            }
+        }
+        let _ = loaded;
+        done[idx] = true;
     }
 
     for m in &img.metadata.modules {
-        if m.tier == ModuleTier::RuntimeOrApp && m.base != 0 {
-            let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-            if VirtualQuery(
-                Some(m.base as usize as *const c_void),
-                &mut mbi,
-                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-            ) != 0
-                && mbi.State == MEM_RESERVE
-                && mbi.Type == MEM_PRIVATE
-                && (mbi.AllocationBase as u64) == m.base
-            {
-                let _ = VirtualFree(m.base as usize as *mut c_void, 0, MEM_RELEASE);
-            }
-        }
-    }
-
-    for wide in to_load {
-        for _ in 0..5 {
-            if LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_FLAGS(0x0000_1100)).is_ok()
-                || LoadLibraryW(PCWSTR(wide.as_ptr())).is_ok()
-            {
-                break;
-            }
-            Sleep(2);
+        if m.tier == ModuleTier::RuntimeOrApp {
+            release_module_placeholder_if_reserved(m.base);
         }
     }
 }
@@ -2493,8 +2748,28 @@ unsafe fn complete_rendezvous_accept(pending: PendingRendezvousAccept) -> bool {
     let close_ptr = ORIG_WS_CLOSESOCKET.load(Ordering::Acquire);
     let sso_ptr = ORIG_WS_SETSOCKOPT.load(Ordering::Acquire);
     let recv_ptr = ORIG_WS_RECV.load(Ordering::Acquire);
+    let wait_ptr = ORIG_NT_WAIT_SINGLE.load(Ordering::Acquire);
     if close_ptr.is_null() || sso_ptr.is_null() || recv_ptr.is_null() {
-        let _ = CloseHandle(pending.ev);
+        if !pending.immediately_done {
+            let _ = CancelIoEx(
+                HANDLE(pending.temp_ls as *mut c_void),
+                Some(&*pending.ov as *const RawOverlappedBox as *const OVERLAPPED),
+            );
+            let mut cancel_drained = false;
+            if !wait_ptr.is_null() {
+                let orig_wait: NtWaitForSingleObjectFn = std::mem::transmute(wait_ptr);
+                let mut rel_500ms: i64 = -5_000_000;
+                cancel_drained = orig_wait(pending.ev.0, 0, &mut rel_500ms) == 0;
+            }
+            if cancel_drained {
+                let _ = CloseHandle(pending.ev);
+            } else {
+                std::mem::forget(pending.ov);
+                std::mem::forget(pending._addr_buf);
+            }
+        } else {
+            let _ = CloseHandle(pending.ev);
+        }
         return false;
     }
     let orig_close: WsClosesocketFn = std::mem::transmute(close_ptr);
@@ -2502,7 +2777,6 @@ unsafe fn complete_rendezvous_accept(pending: PendingRendezvousAccept) -> bool {
     let orig_recv: WsRecvFn = std::mem::transmute(recv_ptr);
 
     let mut accepted_ok = pending.immediately_done;
-    let wait_ptr = ORIG_NT_WAIT_SINGLE.load(Ordering::Acquire);
     if !accepted_ok && !wait_ptr.is_null() {
         let orig_wait: NtWaitForSingleObjectFn = std::mem::transmute(wait_ptr);
         let mut rel_10s: i64 = -100_000_000;
@@ -2516,12 +2790,18 @@ unsafe fn complete_rendezvous_accept(pending: PendingRendezvousAccept) -> bool {
             Some(&*pending.ov as *const RawOverlappedBox as *const OVERLAPPED),
         );
         let _ = orig_close(pending.temp_ls);
+        let mut cancel_drained = false;
         if !wait_ptr.is_null() {
             let orig_wait: NtWaitForSingleObjectFn = std::mem::transmute(wait_ptr);
             let mut rel_500ms: i64 = -5_000_000;
-            let _ = orig_wait(pending.ev.0, 0, &mut rel_500ms);
+            cancel_drained = orig_wait(pending.ev.0, 0, &mut rel_500ms) == 0;
         }
-        let _ = CloseHandle(pending.ev);
+        if cancel_drained {
+            let _ = CloseHandle(pending.ev);
+        } else {
+            std::mem::forget(pending.ov);
+            std::mem::forget(pending._addr_buf);
+        }
         return false;
     }
     let _ = CloseHandle(pending.ev);
@@ -2629,6 +2909,97 @@ unsafe fn reconstruct_pinned_winsock_sockets(
         if target_val == 0 {
             continue;
         }
+        if let Some(TcpReconnectAction::AdoptEscrowedProtocolInfo { proto_info_bytes }) = directives
+            .iter()
+            .find(|d| d.socket_handle == target_val)
+            .map(|d| &d.action)
+        {
+            if proto_info_bytes.len() != std::mem::size_of::<WsaProtocolInfoWRaw>() {
+                report.sockets_failed.push(target_val);
+                continue;
+            }
+            let mut pinfo: WsaProtocolInfoWRaw =
+                std::ptr::read_unaligned(proto_info_bytes.as_ptr() as *const WsaProtocolInfoWRaw);
+            let cur_res = pinfo.provider_reserved as u64;
+            let mut slot_ready = cur_res == target_val;
+            if !slot_ready && cur_res != 0 {
+                if let Some(pos) = local_spacers
+                    .iter()
+                    .position(|h| (h.0 as u64) == target_val)
+                {
+                    let sp = local_spacers.swap_remove(pos);
+                    let _ = CloseHandle(sp);
+                }
+                force_close_slot(target_val);
+                let mut above_cnt = 0usize;
+                for _ in 0..8192 {
+                    let mut nh = HANDLE::default();
+                    let ok = DuplicateHandle(
+                        GetCurrentProcess(),
+                        HANDLE(cur_res as usize as *mut c_void),
+                        GetCurrentProcess(),
+                        &mut nh,
+                        0,
+                        hrec.inheritable,
+                        DUPLICATE_SAME_ACCESS,
+                    )
+                    .is_ok();
+                    if !ok || nh.is_invalid() {
+                        break;
+                    }
+                    let nval = nh.0 as u64;
+                    if nval == target_val {
+                        slot_ready = true;
+                        break;
+                    }
+                    local_spacers.push(nh);
+                    if nval > target_val {
+                        above_cnt += 1;
+                        if above_cnt >= 1024 {
+                            break;
+                        }
+                        if (above_cnt & 15) == 0 {
+                            if let Some(pos) = local_spacers
+                                .iter()
+                                .rposition(|h| (h.0 as u64) < target_val)
+                            {
+                                let sp = local_spacers.swap_remove(pos);
+                                let _ = CloseHandle(sp);
+                            }
+                            force_close_slot(target_val);
+                        }
+                    }
+                }
+                if slot_ready {
+                    let _ = CloseHandle(HANDLE(cur_res as usize as *mut c_void));
+                    pinfo.provider_reserved = target_val as u32;
+                }
+            }
+            if slot_ready {
+                let adopted = orig_wsa_sock(
+                    -1,
+                    -1,
+                    -1,
+                    &pinfo as *const WsaProtocolInfoWRaw as *const c_void,
+                    0,
+                    *wsa_flags,
+                );
+                if adopted != usize::MAX && (adopted as u64) == target_val {
+                    claimed_sockets.push((hrec, adopted));
+                } else {
+                    if adopted != usize::MAX {
+                        socket_spacers.push(adopted);
+                    }
+                    report.sockets_failed.push(target_val);
+                }
+            } else {
+                if cur_res != 0 {
+                    let _ = CloseHandle(HANDLE(cur_res as usize as *mut c_void));
+                }
+                report.sockets_failed.push(target_val);
+            }
+            continue;
+        }
         force_close_slot(target_val);
         let mut created_sock = usize::MAX;
         let mut above_count = 0usize;
@@ -2667,9 +3038,57 @@ unsafe fn reconstruct_pinned_winsock_sockets(
         }
     }
 
+    struct DirectiveSocketMeta {
+        created_sock: usize,
+        tcp_nodelay: bool,
+        non_blocking: bool,
+        unread_recv_bytes: Vec<u8>,
+        is_escrow: bool,
+        escrow_id: [u8; 16],
+        expected_bound: Vec<u8>,
+        expected_peer: Vec<u8>,
+    }
+
+    fn canonical_sockaddr_ip_port(sa: &[u8]) -> Option<(u16, [u8; 16])> {
+        if sa.len() < 8 {
+            return None;
+        }
+        let family = u16::from_le_bytes([sa[0], sa[1]]);
+        let port = u16::from_be_bytes([sa[2], sa[3]]);
+        if port == 0 {
+            return None;
+        }
+        if family == 2 {
+            let mut raw = [0u8; 16];
+            raw[10] = 0xFF;
+            raw[11] = 0xFF;
+            raw[12..16].copy_from_slice(&sa[4..8]);
+            Some((port, raw))
+        } else if family == 23 && sa.len() >= 24 {
+            let mut raw = [0u8; 16];
+            raw.copy_from_slice(&sa[8..24]);
+            Some((port, raw))
+        } else {
+            None
+        }
+    }
+
+    fn sockaddrs_match_exact(a: &[u8], b: &[u8]) -> bool {
+        if a == b && !a.is_empty() {
+            return true;
+        }
+        let (Some((pa, ra)), Some((pb, rb))) =
+            (canonical_sockaddr_ip_port(a), canonical_sockaddr_ip_port(b))
+        else {
+            return false;
+        };
+        pa == pb && ra == rb
+    }
+
     let mut pending_accepts: Vec<PendingRendezvousAccept> = Vec::new();
     let mut connect_tasks: Vec<Box<ConnectPeerTask>> = Vec::new();
-    let mut directive_meta: HashMap<u64, (usize, bool, bool, Vec<u8>)> = HashMap::new();
+    let mut directive_meta: HashMap<u64, DirectiveSocketMeta> = HashMap::new();
+    let mut escrowed_succeeded: Vec<u64> = Vec::new();
     let mut non_directive_sockets: Vec<(&ntcr_format::HandleRecord, usize)> = Vec::new();
 
     for (hrec, created_sock) in claimed_sockets {
@@ -2678,8 +3097,10 @@ unsafe fn reconstruct_pinned_winsock_sockets(
             tcp_nodelay,
             ipv6_v6only,
             bound_sockaddr,
+            peer_sockaddr,
             non_blocking,
             unread_recv_bytes,
+            escrow_id,
             ..
         } = &hrec.detail
         else {
@@ -2704,14 +3125,22 @@ unsafe fn reconstruct_pinned_winsock_sockets(
         }
 
         if let Some(dir) = directives.iter().find(|d| d.socket_handle == target_val) {
+            let is_escrow = matches!(
+                dir.action,
+                TcpReconnectAction::AdoptEscrowedProtocolInfo { .. }
+            );
             directive_meta.insert(
                 target_val,
-                (
+                DirectiveSocketMeta {
                     created_sock,
-                    *tcp_nodelay,
-                    *non_blocking,
-                    unread_recv_bytes.clone(),
-                ),
+                    tcp_nodelay: *tcp_nodelay,
+                    non_blocking: *non_blocking,
+                    unread_recv_bytes: unread_recv_bytes.clone(),
+                    is_escrow,
+                    escrow_id: *escrow_id,
+                    expected_bound: bound_sockaddr.clone(),
+                    expected_peer: peer_sockaddr.clone(),
+                },
             );
             match &dir.action {
                 TcpReconnectAction::ListenAndAcceptOnce {
@@ -2745,6 +3174,9 @@ unsafe fn reconstruct_pinned_winsock_sockets(
                         ok: false,
                     }));
                 }
+                TcpReconnectAction::AdoptEscrowedProtocolInfo { .. } => {
+                    escrowed_succeeded.push(target_val);
+                }
             }
         } else {
             non_directive_sockets.push((hrec, created_sock));
@@ -2752,12 +3184,14 @@ unsafe fn reconstruct_pinned_winsock_sockets(
     }
 
     let create_th_ptr = ORIG_CREATE_THREAD.load(Ordering::Acquire);
-    let mut connect_threads: Vec<*mut c_void> = Vec::with_capacity(connect_tasks.len());
+    let mut connect_slots: Vec<(Box<ConnectPeerTask>, Option<*mut c_void>, u64)> =
+        Vec::with_capacity(connect_tasks.len());
     if !create_th_ptr.is_null() {
         let create_fn: CreateThreadFn = std::mem::transmute(create_th_ptr);
-        for task in &mut connect_tasks {
+        for mut task in connect_tasks {
+            let tval = task.target_val;
             let mut tid = 0u32;
-            let raw_ptr = &mut **task as *mut ConnectPeerTask as *mut c_void;
+            let raw_ptr = &mut *task as *mut ConnectPeerTask as *mut c_void;
             let th = create_fn(
                 null_mut(),
                 0,
@@ -2773,22 +3207,25 @@ unsafe fn reconstruct_pinned_winsock_sockets(
                     &task.handshake_token,
                     task.is_ipv6,
                 );
+                connect_slots.push((task, None, tval));
             } else {
-                connect_threads.push(th);
+                connect_slots.push((task, Some(th), tval));
             }
         }
     } else {
-        for task in &mut connect_tasks {
+        for mut task in connect_tasks {
+            let tval = task.target_val;
             task.ok = run_connect_to_peer_blocking(
                 task.created_sock,
                 task.target_port,
                 &task.handshake_token,
                 task.is_ipv6,
             );
+            connect_slots.push((task, None, tval));
         }
     }
 
-    let mut succeeded_directives: Vec<u64> = Vec::new();
+    let mut succeeded_directives: Vec<u64> = escrowed_succeeded;
     for pa in pending_accepts {
         let tval = pa.target_val;
         if complete_rendezvous_accept(pa) {
@@ -2799,56 +3236,85 @@ unsafe fn reconstruct_pinned_winsock_sockets(
     }
 
     let wait_ptr = ORIG_NT_WAIT_SINGLE.load(Ordering::Acquire);
-    for th in connect_threads {
-        if !wait_ptr.is_null() {
-            let orig_wait: NtWaitForSingleObjectFn = std::mem::transmute(wait_ptr);
-            let mut rel_15s: i64 = -150_000_000;
-            let _ = orig_wait(th, 0, &mut rel_15s);
+    for (task, th_opt, tval) in connect_slots {
+        if let Some(th) = th_opt {
+            let joined = if !wait_ptr.is_null() {
+                let orig_wait: NtWaitForSingleObjectFn = std::mem::transmute(wait_ptr);
+                let mut rel_15s: i64 = -150_000_000;
+                orig_wait(th, 0, &mut rel_15s) == 0
+            } else {
+                false
+            };
+            let _ = CloseHandle(HANDLE(th));
+            if !joined {
+                std::mem::forget(task);
+                if !report.sockets_failed.contains(&tval) {
+                    report.sockets_failed.push(tval);
+                }
+                continue;
+            }
         }
-        let _ = CloseHandle(HANDLE(th));
-    }
-    for task in &connect_tasks {
         if task.ok {
-            succeeded_directives.push(task.target_val);
-        } else if !report.sockets_failed.contains(&task.target_val) {
-            report.sockets_failed.push(task.target_val);
+            succeeded_directives.push(tval);
+        } else if !report.sockets_failed.contains(&tval) {
+            report.sockets_failed.push(tval);
         }
     }
 
-    for (target_val, (created_sock, tcp_nodelay, non_blocking, unread_recv_bytes)) in directive_meta
-    {
+    for (target_val, meta) in directive_meta {
         if succeeded_directives.contains(&target_val) {
-            if !sso_ptr.is_null() && tcp_nodelay {
+            if !sso_ptr.is_null() && meta.tcp_nodelay {
                 let orig_sso: WsSetsockoptFn = std::mem::transmute(sso_ptr);
                 let on: i32 = 1;
-                let _ = orig_sso(created_sock, 6, 0x0001, &on as *const _ as *const u8, 4);
+                let _ = orig_sso(meta.created_sock, 6, 0x0001, &on as *const _ as *const u8, 4);
             }
+            let mut got_local = Vec::new();
+            let mut got_peer = Vec::new();
             if !gsn_ptr.is_null() {
                 let gsn: WsGetsocknameFn = std::mem::transmute(gsn_ptr);
                 let mut storage = [0u8; 128];
                 let mut slen = 128i32;
-                if gsn(created_sock, storage.as_mut_ptr(), &mut slen) == 0 && slen > 0 && slen <= 128
+                if gsn(meta.created_sock, storage.as_mut_ptr(), &mut slen) == 0
+                    && slen > 0
+                    && slen <= 128
                 {
-                    actual_sockaddrs.insert(target_val, storage[..slen as usize].to_vec());
+                    got_local = storage[..slen as usize].to_vec();
+                    actual_sockaddrs.insert(target_val, got_local.clone());
                 }
             }
             if !gpn_ptr.is_null() {
                 let gpn: WsGetpeernameFn = std::mem::transmute(gpn_ptr);
                 let mut storage = [0u8; 128];
                 let mut slen = 128i32;
-                if gpn(created_sock, storage.as_mut_ptr(), &mut slen) == 0 && slen > 0 && slen <= 128
+                if gpn(meta.created_sock, storage.as_mut_ptr(), &mut slen) == 0
+                    && slen > 0
+                    && slen <= 128
                 {
-                    actual_peernames.insert(target_val, storage[..slen as usize].to_vec());
+                    got_peer = storage[..slen as usize].to_vec();
+                    actual_peernames.insert(target_val, got_peer.clone());
+                }
+            }
+            if meta.is_escrow {
+                let local_ok = meta.expected_bound.is_empty()
+                    || sockaddrs_match_exact(&got_local, &meta.expected_bound);
+                let peer_ok = meta.expected_peer.is_empty()
+                    || sockaddrs_match_exact(&got_peer, &meta.expected_peer);
+                if got_local.is_empty() || got_peer.is_empty() || !local_ok || !peer_ok {
+                    if !report.sockets_failed.contains(&target_val) {
+                        report.sockets_failed.push(target_val);
+                    }
+                } else {
+                    mark_socket_escrow_adopted(target_val, meta.escrow_id, got_local, got_peer);
                 }
             }
         }
-        if non_blocking && !ioctls_ptr.is_null() {
+        if meta.non_blocking && !ioctls_ptr.is_null() {
             let orig_ioctls: WsIoctlsocketFn = std::mem::transmute(ioctls_ptr);
             let mut nb_arg = 1u32;
-            let _ = orig_ioctls(created_sock, 0x8004_667E_u32 as i32, &mut nb_arg);
+            let _ = orig_ioctls(meta.created_sock, 0x8004_667E_u32 as i32, &mut nb_arg);
         }
-        if !unread_recv_bytes.is_empty() {
-            seed_socket_recv_prefetch(target_val, unread_recv_bytes);
+        if !meta.is_escrow && !meta.unread_recv_bytes.is_empty() {
+            seed_socket_recv_prefetch(target_val, meta.unread_recv_bytes);
         }
     }
 
@@ -3048,13 +3514,23 @@ unsafe fn finalize_inproc_iocp_and_sockets(
             Key: assoc.completion_key as usize as *mut c_void,
         };
         let mut iosb = IoStatusBlock::default();
-        let st = NtSetInformationFile(
+        let mut st = NtSetInformationFile(
             assoc.file_or_socket_handle as usize as *mut c_void,
             &mut iosb,
             &fci as *const _ as *mut c_void,
             std::mem::size_of::<FileCompletionInformation>() as u32,
             30,
         );
+        if !nt_ok(st) {
+            iosb = IoStatusBlock::default();
+            st = NtSetInformationFile(
+                assoc.file_or_socket_handle as usize as *mut c_void,
+                &mut iosb,
+                &fci as *const _ as *mut c_void,
+                std::mem::size_of::<FileCompletionInformation>() as u32,
+                61,
+            );
+        }
         if !nt_ok(st) {
             report
                 .iocp_associations_failed
@@ -3125,6 +3601,7 @@ unsafe fn finalize_inproc_iocp_and_sockets(
                 peer_sockaddr,
                 is_accepted_peer,
                 non_blocking,
+                escrow_id,
                 ..
             } => {
                 let effective_addr = actual_sockaddrs
@@ -3150,6 +3627,7 @@ unsafe fn finalize_inproc_iocp_and_sockets(
                     is_accepted_peer: *is_accepted_peer,
                     non_blocking: *non_blocking,
                     unread_recv_bytes: Vec::new(),
+                    escrow_id: *escrow_id,
                 });
             }
             HandleDetail::NamedPipeEndpoint {

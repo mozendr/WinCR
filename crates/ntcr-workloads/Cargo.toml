@@ -27,6 +27,14 @@ path = "src/bin/spot_sim.rs"
 name = "ntcr-unlaunched-native"
 path = "src/bin/unlaunched_native.rs"
 
+[[bin]]
+name = "ntcr-cuda-worker"
+path = "src/bin/cuda_worker.rs"
+
+[[bin]]
+name = "ntcr-tcp-escrow-worker"
+path = "src/bin/tcp_escrow_worker.rs"
+
 [dependencies]
 anyhow.workspace = true
 blake3.workspace = true

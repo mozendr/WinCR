@@ -1,7 +1,9 @@
 pub mod capture;
+pub mod cuda_broker;
 pub mod handles;
 pub mod restore;
 pub mod spawn;
+pub mod tcp_escrow;
 pub mod tcp_proxy;
 
 use anyhow::{bail, Context, Result};

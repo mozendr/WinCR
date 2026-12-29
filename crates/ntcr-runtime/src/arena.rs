@@ -5,7 +5,8 @@ use ntcr_format::{
 use ntcr_ipc::{ENV_VIRTUAL_PID, ENV_VIRTUAL_PPID};
 use ntcr_sys::{
     nt_ok, virtual_alloc_in_range, LdrLockLoaderLock, LdrUnlockLoaderLock, MemExtendedParameter,
-    NtQueryInformationProcess, NtUnmapViewOfSection, ProcessBasicInformation, STATUS_SUCCESS,
+    NtQueryInformationProcess, NtQueryInformationThread, NtUnmapViewOfSection,
+    ProcessBasicInformation, STATUS_SUCCESS,
 };
 use std::ffi::c_void;
 use std::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null_mut, write_bytes};
@@ -118,6 +119,18 @@ static DATA_MOD_STARTS: [AtomicU64; MAX_MODULE_RANGES] =
 static DATA_MOD_ENDS: [AtomicU64; MAX_MODULE_RANGES] =
     [const { AtomicU64::new(0) }; MAX_MODULE_RANGES];
 static DATA_MOD_COUNT: AtomicU32 = AtomicU32::new(0);
+const MAX_NV_MOD_RANGES: usize = 64;
+static NV_MOD_STARTS: [AtomicU64; MAX_NV_MOD_RANGES] =
+    [const { AtomicU64::new(0) }; MAX_NV_MOD_RANGES];
+static NV_MOD_ENDS: [AtomicU64; MAX_NV_MOD_RANGES] =
+    [const { AtomicU64::new(0) }; MAX_NV_MOD_RANGES];
+static NV_MOD_COUNT: AtomicU32 = AtomicU32::new(0);
+const CUDA_CALL_SLOTS: usize = 512;
+static CUDA_CALL_TIDS: [AtomicU32; CUDA_CALL_SLOTS] =
+    [const { AtomicU32::new(0) }; CUDA_CALL_SLOTS];
+const NV_BG_CACHE_SLOTS: usize = 256;
+static NV_BG_CACHE: [AtomicU64; NV_BG_CACHE_SLOTS] =
+    [const { AtomicU64::new(0) }; NV_BG_CACHE_SLOTS];
 static HOOKS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ARENAS_LOCKED_FOR_CKPT: AtomicBool = AtomicBool::new(false);
 
@@ -380,6 +393,110 @@ pub fn is_in_reentrancy() -> bool {
     unsafe { tid_is_marked(current_tid_fast()) }
 }
 
+pub struct CudaDriverCallGuard {
+    slot: Option<usize>,
+}
+
+impl CudaDriverCallGuard {
+    #[inline]
+    pub fn enter() -> Self {
+        let tid = unsafe { current_tid_fast() };
+        if tid == 0 {
+            return Self { slot: None };
+        }
+        for s in &CUDA_CALL_TIDS {
+            if s.load(Ordering::Acquire) == tid {
+                return Self { slot: None };
+            }
+        }
+        for (i, s) in CUDA_CALL_TIDS.iter().enumerate() {
+            if s.compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Self { slot: Some(i) };
+            }
+        }
+        Self { slot: None }
+    }
+}
+
+impl Drop for CudaDriverCallGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(i) = self.slot {
+            CUDA_CALL_TIDS[i].store(0, Ordering::Release);
+        }
+    }
+}
+
+#[inline]
+pub fn is_in_cuda_driver_call() -> bool {
+    let tid = unsafe { current_tid_fast() };
+    if tid == 0 {
+        return false;
+    }
+    for s in &CUDA_CALL_TIDS {
+        if s.load(Ordering::Acquire) == tid {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn invalidate_nv_bg_tid_cache(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    let idx = ((tid as usize).wrapping_mul(2654435761) >> 24) & (NV_BG_CACHE_SLOTS - 1);
+    let cur = NV_BG_CACHE[idx].load(Ordering::Acquire);
+    if ((cur >> 8) as u32) == tid {
+        let _ = NV_BG_CACHE[idx].compare_exchange(cur, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+unsafe fn is_current_thread_nvidia_bg() -> bool {
+    let nv_cnt = (NV_MOD_COUNT.load(Ordering::Acquire) as usize).min(MAX_NV_MOD_RANGES);
+    if nv_cnt == 0 {
+        return false;
+    }
+    let tid = current_tid_fast();
+    if tid == 0 {
+        return false;
+    }
+    let idx = ((tid as usize).wrapping_mul(2654435761) >> 24) & (NV_BG_CACHE_SLOTS - 1);
+    let cached = NV_BG_CACHE[idx].load(Ordering::Acquire);
+    if ((cached >> 8) as u32) == tid {
+        let f = (cached & 0xFF) as u8;
+        if f != 0 {
+            return f == 2;
+        }
+    }
+    let mut start_va: usize = 0;
+    let st = NtQueryInformationThread(
+        -2isize as *mut c_void,
+        9,
+        &mut start_va as *mut usize as *mut c_void,
+        std::mem::size_of::<usize>() as u32,
+        null_mut(),
+    );
+    if !nt_ok(st) || start_va == 0 {
+        return false;
+    }
+    let sva = start_va as u64;
+    let mut is_nv = false;
+    for i in 0..nv_cnt {
+        let s = NV_MOD_STARTS[i].load(Ordering::Relaxed);
+        let e = NV_MOD_ENDS[i].load(Ordering::Relaxed);
+        if sva >= s && sva < e {
+            is_nv = true;
+            break;
+        }
+    }
+    let packed = ((tid as u64) << 8) | if is_nv { 2u64 } else { 1u64 };
+    NV_BG_CACHE[idx].store(packed, Ordering::Release);
+    is_nv
+}
+
 #[inline]
 unsafe fn current_process_heap_fast() -> u64 {
     let peb: usize;
@@ -415,6 +532,29 @@ fn u16_contains_ascii_ci(words: &[u16], needle_lower: &[u8]) -> bool {
     false
 }
 
+fn u16_starts_with_ascii_ci(words: &[u16], prefix_lower: &[u8]) -> bool {
+    words.len() >= prefix_lower.len()
+        && ascii_eq_ignore_case_u16(&words[..prefix_lower.len()], prefix_lower)
+}
+
+fn is_nvidia_or_cuda_module(full_path_words: &[u16], basename: &[u16]) -> bool {
+    ascii_eq_ignore_case_u16(basename, b"nvcuda.dll")
+        || ascii_eq_ignore_case_u16(basename, b"nvcuda64.dll")
+        || ascii_eq_ignore_case_u16(basename, b"nvml.dll")
+        || ascii_eq_ignore_case_u16(basename, b"nvapi64.dll")
+        || ascii_eq_ignore_case_u16(basename, b"nvcudart_hybrid64.dll")
+        || u16_starts_with_ascii_ci(basename, b"cudart64_")
+        || u16_starts_with_ascii_ci(basename, b"cublas")
+        || u16_starts_with_ascii_ci(basename, b"cudnn")
+        || u16_starts_with_ascii_ci(basename, b"nvrtc")
+        || u16_starts_with_ascii_ci(basename, b"cufft")
+        || u16_starts_with_ascii_ci(basename, b"curand")
+        || u16_starts_with_ascii_ci(basename, b"cusolver")
+        || u16_starts_with_ascii_ci(basename, b"cusparse")
+        || u16_contains_ascii_ci(full_path_words, b"\\nvidia corporation\\")
+        || u16_contains_ascii_ci(full_path_words, b"\\driverstore\\filerepository\\")
+}
+
 unsafe fn module_uses_app_heap(full_path_words: &[u16], is_first: bool) -> bool {
     if is_first {
         return true;
@@ -428,6 +568,7 @@ unsafe fn module_uses_app_heap(full_path_words: &[u16], is_first: bool) -> bool 
     let basename = &full_path_words[base_start..];
     if ascii_eq_ignore_case_u16(basename, b"ntcr_runtime.dll")
         || ascii_eq_ignore_case_u16(basename, b"windhawk.dll")
+        || is_nvidia_or_cuda_module(full_path_words, basename)
     {
         return false;
     }
@@ -465,6 +606,7 @@ unsafe fn module_has_restored_data(full_path_words: &[u16], is_first: bool) -> b
         || ascii_eq_ignore_case_u16(basename, b"vcruntime140_1.dll")
         || ascii_eq_ignore_case_u16(basename, b"msvcp140.dll")
         || ascii_eq_ignore_case_u16(basename, b"windhawk.dll")
+        || is_nvidia_or_cuda_module(full_path_words, basename)
     {
         return false;
     }
@@ -512,6 +654,7 @@ pub unsafe fn refresh_module_alloc_ranges() {
         let mut allow_n = 0usize;
         let mut bypass_n = 0usize;
         let mut data_n = 0usize;
+        let mut nv_n = 0usize;
         let mut idx = 0usize;
         while cur != 0 && cur != head && idx < 512 {
             let base = *((cur + 0x30) as *const u64);
@@ -520,6 +663,17 @@ pub unsafe fn refresh_module_alloc_ranges() {
             let buf_ptr = *((cur + 0x50) as *const *const u16);
             if base != 0 && size != 0 && !buf_ptr.is_null() && byte_len >= 2 {
                 let words = std::slice::from_raw_parts(buf_ptr, byte_len / 2);
+                let mut bstart = 0usize;
+                for (wi, &w) in words.iter().enumerate() {
+                    if w == b'\\' as u16 || w == b'/' as u16 {
+                        bstart = wi + 1;
+                    }
+                }
+                if is_nvidia_or_cuda_module(words, &words[bstart..]) && nv_n < MAX_NV_MOD_RANGES {
+                    NV_MOD_STARTS[nv_n].store(base, Ordering::Relaxed);
+                    NV_MOD_ENDS[nv_n].store(base + size, Ordering::Relaxed);
+                    nv_n += 1;
+                }
                 if module_uses_app_heap(words, idx == 0) {
                     if allow_n < MAX_MODULE_RANGES {
                         ALLOW_MOD_STARTS[allow_n].store(base, Ordering::Relaxed);
@@ -543,6 +697,7 @@ pub unsafe fn refresh_module_alloc_ranges() {
         ALLOW_MOD_COUNT.store(allow_n as u32, Ordering::Release);
         BYPASS_MOD_COUNT.store(bypass_n as u32, Ordering::Release);
         DATA_MOD_COUNT.store(data_n as u32, Ordering::Release);
+        NV_MOD_COUNT.store(nv_n as u32, Ordering::Release);
     }
 
     let odd = RANGE_SEQ.load(Ordering::Relaxed);
@@ -1245,6 +1400,13 @@ pub fn record_mirror_mapped_range(start: u64, end: u64) {
     let _g = ReentrancyGuard::force_enter();
     if let Ok(mut mir) = MIRROR_MAPPED_RANGES.lock() {
         mir.push((start, end));
+    }
+}
+
+pub fn remove_mirror_mapped_range(addr: u64) {
+    let _g = ReentrancyGuard::force_enter();
+    if let Ok(mut mir) = MIRROR_MAPPED_RANGES.lock() {
+        mir.retain(|&(s, _)| s != addr);
     }
 }
 
@@ -2169,6 +2331,32 @@ pub unsafe extern "system" fn hook_nt_allocate_virtual_memory(
         0
     };
 
+    if is_self
+        && (allocation_type & MEM_RESERVE.0) != 0
+        && (is_in_cuda_driver_call() || is_current_thread_nvidia_bg())
+    {
+        let st = orig(
+            process_handle,
+            base_address,
+            zero_bits,
+            region_size,
+            allocation_type,
+            protect,
+        );
+        if nt_ok(st)
+            && !base_address.is_null()
+            && !(*base_address).is_null()
+            && !region_size.is_null()
+        {
+            let ab = *base_address as u64;
+            let al = *region_size as u64;
+            if !in_runtime_private(ab) && al > 0 {
+                record_mirror_mapped_range(ab, ab.saturating_add(al));
+            }
+        }
+        return st;
+    }
+
     if HOOKS_ACTIVE.load(Ordering::Acquire)
         && !is_in_reentrancy()
         && is_self
@@ -2279,6 +2467,33 @@ pub unsafe extern "system" fn hook_nt_allocate_virtual_memory_ex(
         0
     };
 
+    if is_self
+        && (allocation_type & MEM_RESERVE.0) != 0
+        && (is_in_cuda_driver_call() || is_current_thread_nvidia_bg())
+    {
+        let st = orig(
+            process_handle,
+            base_address,
+            region_size,
+            allocation_type,
+            protect,
+            extended_parameters,
+            extended_parameter_count,
+        );
+        if nt_ok(st)
+            && !base_address.is_null()
+            && !(*base_address).is_null()
+            && !region_size.is_null()
+        {
+            let ab = *base_address as u64;
+            let al = *region_size as u64;
+            if !in_runtime_private(ab) && al > 0 {
+                record_mirror_mapped_range(ab, ab.saturating_add(al));
+            }
+        }
+        return st;
+    }
+
     if HOOKS_ACTIVE.load(Ordering::Acquire)
         && !is_in_reentrancy()
         && is_self
@@ -2378,11 +2593,15 @@ pub unsafe extern "system" fn hook_nt_free_virtual_memory(
     free_type: u32,
 ) -> i32 {
     let is_self = process_handle as isize == -1 || process_handle.is_null();
+    let mut deferred_mirror_release_addr: u64 = 0;
     if is_self && !base_address.is_null() && !(*base_address).is_null() {
         let addr = *base_address as u64;
         if !in_runtime_private(addr) {
             if (free_type & MEM_RELEASE.0) != 0 {
                 let req_zero_len = region_size.is_null() || *region_size == 0;
+                if req_zero_len {
+                    deferred_mirror_release_addr = addr;
+                }
                 if req_zero_len && !is_in_reentrancy() {
                     let _guard = ReentrancyGuard::force_enter();
                     let c = ctrl_ptr();
@@ -2404,7 +2623,11 @@ pub unsafe extern "system" fn hook_nt_free_virtual_memory(
                         && (mbi.AllocationBase as u64) == addr
                         && take_exact_restored_cow_base(addr)
                     {
-                        return NtUnmapViewOfSection(-1isize as *mut c_void, mbi.AllocationBase);
+                        let ust = NtUnmapViewOfSection(-1isize as *mut c_void, mbi.AllocationBase);
+                        if nt_ok(ust) && deferred_mirror_release_addr != 0 {
+                            remove_mirror_mapped_range(deferred_mirror_release_addr);
+                        }
+                        return ust;
                     }
                 }
             } else if (free_type & MEM_DECOMMIT.0) != 0
@@ -2454,7 +2677,11 @@ pub unsafe extern "system" fn hook_nt_free_virtual_memory(
     }
 
     let orig: NtFreeVirtualMemoryFn = std::mem::transmute(ORIG_NT_FREE_VM.load(Ordering::Acquire));
-    orig(process_handle, base_address, region_size, free_type)
+    let st = orig(process_handle, base_address, region_size, free_type);
+    if nt_ok(st) && deferred_mirror_release_addr != 0 {
+        remove_mirror_mapped_range(deferred_mirror_release_addr);
+    }
+    st
 }
 
 pub unsafe extern "system" fn hook_nt_protect_virtual_memory(

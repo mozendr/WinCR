@@ -6,11 +6,13 @@ use std::path::Path;
 use thiserror::Error;
 
 pub const IMAGE_MAGIC: [u8; 8] = *b"NTCRIMG1";
-pub const IMAGE_VERSION: u32 = 3;
+pub const IMAGE_VERSION: u32 = 4;
 pub const HEADER_SIZE: usize = 96;
 
 pub const FLAG_INCREMENTAL: u32 = 1 << 0;
 pub const FLAG_PROCESS_TREE: u32 = 1 << 1;
+pub const FLAG_HAS_CUDA_GPU: u32 = 1 << 2;
+pub const GPU_CHUNK_BYTES: usize = 65536;
 
 pub const ALLOC_GRANULARITY: u64 = 0x10000;
 pub const PAGE_SIZE: u64 = 0x1000;
@@ -23,6 +25,14 @@ pub const VALLOC_ARENA_END: u64 = 0x0000_01D0_0000_0000;
 
 pub const RUNTIME_PRIVATE_BASE: u64 = 0x0000_0300_0000_0000;
 pub const RUNTIME_PRIVATE_END: u64 = 0x0000_0301_0000_0000;
+
+pub const CUDA_VMM_ARENA_BASE: u64 = 0x0000_000C_0000_0000;
+pub const CUDA_VMM_ARENA_END: u64 = 0x0000_0010_0000_0000;
+
+#[inline]
+pub const fn in_cuda_vmm_arena(addr: u64) -> bool {
+    addr >= CUDA_VMM_ARENA_BASE && addr < CUDA_VMM_ARENA_END
+}
 
 #[inline]
 pub const fn in_heap_arena(addr: u64) -> bool {
@@ -90,6 +100,7 @@ pub enum SectionKind {
     PrivatePages,
     IncrementalPages,
     TreeManifest,
+    GpuVramPayload,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -324,6 +335,8 @@ pub enum HandleDetail {
         non_blocking: bool,
         #[serde(default)]
         unread_recv_bytes: Vec<u8>,
+        #[serde(default)]
+        escrow_id: [u8; 16],
     },
     NamedPipeEndpoint {
         full_pipe_name: String,
@@ -526,6 +539,113 @@ pub struct CrtFdRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuContextRecord {
+    pub canonical_ctx: u64,
+    pub device_ordinal: i32,
+    pub is_primary: bool,
+    pub flags: u32,
+    #[serde(default)]
+    pub primary_refcount: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuVramChunkMeta {
+    pub offset: u64,
+    pub len: u32,
+    pub blake3: [u8; 32],
+    pub payload_offset: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuVmmExtentMeta {
+    pub extent_id: u32,
+    pub canonical_ctx: u64,
+    pub dptr: u64,
+    pub size: u64,
+    pub immutable_sealed: bool,
+    pub is_slab: bool,
+    #[serde(default)]
+    pub lineage_id: [u8; 16],
+    pub chunks: Vec<GpuVramChunkMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuSubAllocRecord {
+    pub user_dptr: u64,
+    pub user_size: u64,
+    pub extent_id: u32,
+    pub offset_in_extent: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuGlobalVarMeta {
+    pub symbol: String,
+    pub size: u64,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuModuleMeta {
+    pub canonical_mod: u64,
+    pub canonical_ctx: u64,
+    pub image_bytes: Vec<u8>,
+    pub functions: Vec<(u64, String)>,
+    pub globals: Vec<GpuGlobalVarMeta>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuStreamMeta {
+    pub canonical_stream: u64,
+    pub canonical_ctx: u64,
+    pub flags: u32,
+    pub priority: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuEventMeta {
+    pub canonical_event: u64,
+    pub canonical_ctx: u64,
+    pub flags: u32,
+    pub recorded_complete: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuCheckpointState {
+    pub device_name: String,
+    pub device_uuid: [u8; 16],
+    pub compute_major: i32,
+    pub compute_minor: i32,
+    pub driver_version: i32,
+    pub vmm_granularity: u64,
+    pub vmm_arena_cursor: u64,
+    pub active_canonical_ctx: u64,
+    #[serde(default)]
+    pub session_lineage_id: [u8; 16],
+    #[serde(default)]
+    pub free_vmm_ranges: Vec<(u64, u64)>,
+    #[serde(default)]
+    pub thread_ctx_stacks: Vec<(u32, Vec<u64>)>,
+    pub contexts: Vec<GpuContextRecord>,
+    pub extents: Vec<GpuVmmExtentMeta>,
+    pub suballocations: Vec<GpuSubAllocRecord>,
+    pub modules: Vec<GpuModuleMeta>,
+    pub streams: Vec<GpuStreamMeta>,
+    pub events: Vec<GpuEventMeta>,
+    pub gpu_payload_section_id: Option<u32>,
+    pub dtoh_bytes_transferred: u64,
+    pub immutable_bytes_skipped_dtoh: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuCheckpointInput {
+    pub state: GpuCheckpointState,
+    #[serde(default)]
+    pub payload_blob: Vec<u8>,
+    #[serde(default)]
+    pub payload_file: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConsoleStateRecord {
     pub input_mode: u32,
     pub output_mode: u32,
@@ -578,6 +698,8 @@ pub struct ImageMetadata {
     pub crt_fds: Vec<CrtFdRecord>,
     #[serde(default)]
     pub late_attach_warnings: Vec<String>,
+    #[serde(default)]
+    pub gpu_state: Option<GpuCheckpointState>,
     pub tree_manifest: Option<ProcessTreeManifest>,
 }
 
@@ -635,6 +757,7 @@ pub struct ImageBuilder {
     pub frozen_heap_ranges: Vec<(u64, u64)>,
     pub crt_fds: Vec<CrtFdRecord>,
     pub late_attach_warnings: Vec<String>,
+    pub gpu_checkpoint: Option<GpuCheckpointInput>,
     pub tree_manifest: Option<ProcessTreeManifest>,
 }
 
@@ -812,6 +935,61 @@ impl ImageBuilder {
             flags |= FLAG_PROCESS_TREE;
         }
 
+        let gpu_state = if let Some(mut gpu_in) = self.gpu_checkpoint {
+            flags |= FLAG_HAS_CUDA_GPU;
+            let gpu_sec_id = if let Some(ref pfile) = gpu_in.payload_file {
+                let mut src = File::open(pfile)
+                    .with_context(|| format!("opening staged GPU payload {}", pfile.display()))?;
+                let total_len = src.metadata()?.len();
+                if total_len > 0 {
+                    let sec_id = next_section_id;
+                    next_section_id += 1;
+                    let mut hasher = blake3::Hasher::new();
+                    let mut buf = vec![0u8; 256 * 1024];
+                    let mut remaining = total_len;
+                    while remaining > 0 {
+                        let ask = (remaining as usize).min(buf.len());
+                        src.read_exact(&mut buf[..ask])?;
+                        hasher.update(&buf[..ask]);
+                        file.write_all(&buf[..ask])?;
+                        remaining -= ask as u64;
+                    }
+                    let digest = *hasher.finalize().as_bytes();
+                    toc.push(TocEntry {
+                        section_id: sec_id,
+                        kind: SectionKind::GpuVramPayload,
+                        file_offset: cursor,
+                        byte_len: total_len,
+                        blake3: digest,
+                    });
+                    cursor += total_len;
+                    Some(sec_id)
+                } else {
+                    None
+                }
+            } else if !gpu_in.payload_blob.is_empty() {
+                let sec_id = next_section_id;
+                next_section_id += 1;
+                let digest = *blake3::hash(&gpu_in.payload_blob).as_bytes();
+                file.write_all(&gpu_in.payload_blob)?;
+                toc.push(TocEntry {
+                    section_id: sec_id,
+                    kind: SectionKind::GpuVramPayload,
+                    file_offset: cursor,
+                    byte_len: gpu_in.payload_blob.len() as u64,
+                    blake3: digest,
+                });
+                cursor += gpu_in.payload_blob.len() as u64;
+                Some(sec_id)
+            } else {
+                None
+            };
+            gpu_in.state.gpu_payload_section_id = gpu_sec_id;
+            Some(gpu_in.state)
+        } else {
+            None
+        };
+
         let metadata = ImageMetadata {
             manifest: self.manifest,
             modules: self.modules,
@@ -838,6 +1016,7 @@ impl ImageBuilder {
             frozen_heap_ranges: self.frozen_heap_ranges,
             crt_fds: self.crt_fds,
             late_attach_warnings: self.late_attach_warnings,
+            gpu_state,
             tree_manifest: self.tree_manifest,
         };
 
@@ -970,6 +1149,14 @@ pub fn read_section_bytes(path: &Path, toc: &[TocEntry], section_id: u32) -> Res
     Ok(buf)
 }
 
+pub fn locate_section_file_span(toc: &[TocEntry], section_id: u32) -> Result<(u64, u64)> {
+    let entry = toc
+        .iter()
+        .find(|e| e.section_id == section_id)
+        .ok_or_else(|| anyhow::anyhow!("section {section_id} not found"))?;
+    Ok((entry.file_offset, entry.byte_len))
+}
+
 fn hash_file_range(file: &mut File, offset: u64, mut remaining: u64) -> Result<[u8; 32]> {
     file.seek(SeekFrom::Start(offset))?;
     let mut hasher = blake3::Hasher::new();
@@ -1073,6 +1260,7 @@ mod tests {
             frozen_heap_ranges: vec![],
             crt_fds: vec![],
             late_attach_warnings: vec![],
+            gpu_checkpoint: None,
             tree_manifest: None,
         };
 

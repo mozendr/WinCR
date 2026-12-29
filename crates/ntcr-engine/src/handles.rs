@@ -846,6 +846,7 @@ pub fn capture_process_handles_with_probe(
     let mut winsock_by_val: HashMap<u64, LedgerWinsockSocket> = HashMap::new();
     let mut pipes_by_val: HashMap<u64, LedgerNamedPipe> = HashMap::new();
     let mut wait_pkt_set: HashSet<u64> = HashSet::new();
+    let mut control_pipe_set: HashSet<u64> = HashSet::new();
     let mut timer_periods_by_val: HashMap<u64, i32> = HashMap::new();
     let mut timer_manual_by_val: HashMap<u64, bool> = HashMap::new();
     let mapped_views: &[LedgerMappedSectionView] = runtime_state
@@ -876,7 +877,7 @@ pub fn capture_process_handles_with_probe(
         }
         for &ch in &st.control_pipe_handles {
             if ch != 0 {
-                wait_pkt_set.insert(ch);
+                control_pipe_set.insert(ch);
             }
         }
         for &(th, per) in &st.timer_periods {
@@ -921,6 +922,7 @@ pub fn capture_process_handles_with_probe(
                     is_accepted_peer: ws.is_accepted_peer,
                     non_blocking: ws.non_blocking,
                     unread_recv_bytes: ws.unread_recv_bytes,
+                    escrow_id: ws.escrow_id,
                 },
             });
             continue;
@@ -960,6 +962,20 @@ pub fn capture_process_handles_with_probe(
             continue;
         }
         let _guard = AutoHandle(dup);
+
+        if control_pipe_set.contains(&hval) {
+            let tname = if let Some(cached) = type_cache.get(&entry.ObjectTypeIndex) {
+                cached.clone()
+            } else if let Some(queried) = query_object_string_sync(dup, 2) {
+                type_cache.insert(entry.ObjectTypeIndex, queried.clone());
+                queried
+            } else {
+                String::new()
+            };
+            if tname == "File" {
+                continue;
+            }
+        }
 
         if let Some(conc) = iocp_by_val.remove(&hval) {
             let obj_id = dedup.resolve(entry.Object as u64, entry.ObjectTypeIndex, dup);

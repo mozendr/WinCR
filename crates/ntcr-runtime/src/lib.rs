@@ -3,6 +3,7 @@
 mod allocator_private;
 pub mod arena;
 pub mod control;
+pub mod cuda;
 pub mod guard_hooks;
 pub mod iocp;
 pub mod ledger;
@@ -237,6 +238,12 @@ pub(crate) unsafe fn install_runtime_core(mode: RuntimeInitMode) -> Result<(), &
         hook_nt_read_file as *mut c_void,
         &ORIG_NT_READ_FILE,
     );
+    hook_export(
+        ntdll,
+        s!("LdrLoadDll"),
+        cuda::hook_ldr_load_dll as *mut c_void,
+        &cuda::ORIG_LDR_LOAD_DLL,
+    )?;
 
     hook_export(
         ntdll,
@@ -622,6 +629,7 @@ pub(crate) unsafe fn install_runtime_core(mode: RuntimeInitMode) -> Result<(), &
     MinHook::enable_all_hooks().map_err(|_| "MinHook::enable_all_hooks failed")?;
     set_hooks_active(true);
     set_ledger_active(true);
+    cuda::try_install_if_nvcuda_present();
     Ok(())
 }
 
@@ -661,6 +669,11 @@ pub unsafe extern "system" fn ntcr_runtime_restore() -> ! {
 #[no_mangle]
 pub extern "system" fn ntcr_safepoint() {
     check_quiesce_barrier();
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ntcr_cuda_seal_immutable(dptr: u64) -> i32 {
+    cuda::seal_immutable_vmm_extent(dptr)
 }
 
 fn count_inbox_lines() -> u32 {

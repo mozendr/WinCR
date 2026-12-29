@@ -1,4 +1,5 @@
 use crate::absolutize_path;
+use crate::cuda_broker::GpuWeightBroker;
 use crate::handles::{
     open_local_for_detail, reconstruct_handles_exact_ext, replace_remote_handle_slot,
     HandleRestoreReport, PrebuiltTreeResources,
@@ -6,6 +7,7 @@ use crate::handles::{
 use crate::spawn::{
     spawn_suspended_cet_off, wire_entrypoint_and_resume, SpawnOptions, SuspendedChild,
 };
+use crate::tcp_escrow::send_escrow_control_rpc;
 use crate::tcp_proxy::send_proxy_control_rpc;
 use anyhow::{bail, Context, Result};
 use ntcr_format::{
@@ -13,11 +15,12 @@ use ntcr_format::{
     ProcessTreeManifest, VerifiedImage, HEAP_ARENA_BASE, RUNTIME_PRIVATE_BASE, RUNTIME_PRIVATE_END,
 };
 use ntcr_ipc::{
-    InprocFidelityReport, ProxyControlReq, ProxyControlResp, TcpReconnectAction,
-    TcpReconnectDirective, ENV_BRANCH_ID, ENV_INPROC_FIDELITY_FILE, ENV_OVERLAY_ROOT,
+    EscrowControlReq, EscrowControlResp, InprocFidelityReport, ProxyControlReq, ProxyControlResp,
+    TcpReconnectAction, TcpReconnectDirective, WantedEscrowSocket, ENV_BRANCH_ID,
+    ENV_GPU_SHARED_EXTENTS_FILE, ENV_INPROC_FIDELITY_FILE, ENV_OVERLAY_ROOT,
     ENV_REPLAY_ORIG_WORKSPACE, ENV_RESTORE_IMAGE, ENV_RESTORE_READY_EVENT, ENV_RUNTIME_DLL,
-    ENV_STRICT_FIDELITY, ENV_TCP_RECONNECT_FILE, ENV_TREE_THAW_EVENT, ENV_VIRTUAL_PID,
-    ENV_VIRTUAL_PPID, ENV_WORKSPACE_ROOT,
+    ENV_STRICT_FIDELITY, ENV_TCP_ESCROW_PIPE, ENV_TCP_RECONNECT_FILE, ENV_TREE_THAW_EVENT,
+    ENV_VIRTUAL_PID, ENV_VIRTUAL_PPID, ENV_WORKSPACE_ROOT,
 };
 use ntcr_sys::{
     csprng_bytes, nt_ok, query_os_version, query_peb_address, query_teb_address, AutoHandle,
@@ -85,6 +88,8 @@ pub struct RestoreOptions {
     pub strict_fidelity: bool,
     pub virtualize_pid: bool,
     pub tcp_proxy_pipe: Option<String>,
+    pub tcp_escrow_pipe: Option<String>,
+    pub gpu_weight_broker: Option<std::sync::Arc<GpuWeightBroker>>,
     pub restore_console: bool,
 }
 
@@ -104,6 +109,8 @@ impl RestoreOptions {
             strict_fidelity: false,
             virtualize_pid: false,
             tcp_proxy_pipe: None,
+            tcp_escrow_pipe: None,
+            gpu_weight_broker: None,
             restore_console: false,
         }
     }
@@ -122,6 +129,14 @@ pub struct RestoreReceipt {
     pub handles_restored: usize,
     pub handle_fidelity: HandleRestoreReport,
     pub threads_restored: usize,
+    #[serde(default)]
+    pub cuda_gpu_restored: bool,
+    #[serde(default)]
+    pub gpu_extents_restored: usize,
+    #[serde(default)]
+    pub gpu_shared_imported_bytes: u64,
+    #[serde(default)]
+    pub gpu_shared_imported_extents: usize,
     pub elapsed_ms: u64,
 }
 
@@ -142,6 +157,8 @@ pub struct ForkMatrixReceipt {
     pub branch_count: usize,
     pub section_load_ms: u64,
     pub total_spawn_elapsed_ms: u64,
+    #[serde(default)]
+    pub gpu_shared_weights_bytes: u64,
     pub branches: Vec<ForkBranchResult>,
 }
 
@@ -929,10 +946,11 @@ fn load_section_chain(leaf_path: &Path) -> Result<Vec<SectionChainEntry>> {
         });
         if let Some(pref) = parent_opt {
             expected_id = Some(pref.parent_image_id);
-            cur = cur
+            let joined = cur
                 .parent()
                 .unwrap_or_else(|| Path::new("."))
                 .join(&pref.parent_file_name);
+            cur = absolutize_path(&joined)?;
         } else {
             reached_root = true;
             break;
@@ -1094,6 +1112,17 @@ fn child_initial_ranges_collide(child: &SuspendedChild, chain: &[SectionChainEnt
                 || !remote_range_is_free(child.h_process, sv.view_base, sv.view_size))
         {
             return true;
+        }
+    }
+    if let Some(ref gs) = leaf.metadata.gpu_state {
+        for ext in &gs.extents {
+            if ext.dptr != 0
+                && ext.size != 0
+                && (overlaps(ext.dptr, ext.dptr.saturating_add(ext.size))
+                    || !remote_range_is_free(child.h_process, ext.dptr, ext.size))
+            {
+                return true;
+            }
         }
     }
     for m in &leaf.metadata.modules {
@@ -1359,6 +1388,35 @@ fn restore_with_loaded_chain(
         None => local_prebuilt.as_ref().unwrap(),
     };
 
+    let escrow_wanted_sockets: Vec<WantedEscrowSocket> = if opts.tcp_escrow_pipe.is_some() {
+        leaf.metadata
+            .handles
+            .iter()
+            .filter_map(|h| {
+                if let HandleDetail::WinsockSocket {
+                    listening_backlog: None,
+                    bound_sockaddr,
+                    peer_sockaddr,
+                    escrow_id,
+                    ..
+                } = &h.detail
+                {
+                    if h.handle_value != 0 && !peer_sockaddr.is_empty() {
+                        return Some(WantedEscrowSocket {
+                            socket_handle: h.handle_value,
+                            escrow_id: *escrow_id,
+                            bound_sockaddr: bound_sockaddr.clone(),
+                            peer_sockaddr: peer_sockaddr.clone(),
+                        });
+                    }
+                }
+                None
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1371,15 +1429,26 @@ fn restore_with_loaded_chain(
         seq,
         nonce
     ));
-    let tcp_reconnect_file_path = if !tcp_directives.is_empty() {
-        let p = std::env::temp_dir().join(format!(
-            "ntcr_tcp_dir_{}_{}_{}.json",
+    let tcp_reconnect_file_path =
+        if !tcp_directives.is_empty() || !escrow_wanted_sockets.is_empty() {
+            let p = std::env::temp_dir().join(format!(
+                "ntcr_tcp_dir_{}_{}_{}.json",
+                std::process::id(),
+                seq,
+                nonce
+            ));
+            fs::write(&p, serde_json::to_vec(&tcp_directives)?)?;
+            Some(p)
+        } else {
+            None
+        };
+    let gpu_shared_file_path = if opts.gpu_weight_broker.is_some() {
+        Some(std::env::temp_dir().join(format!(
+            "ntcr_gpu_shr_{}_{}_{}.json",
             std::process::id(),
             seq,
             nonce
-        ));
-        fs::write(&p, serde_json::to_vec(&tcp_directives)?)?;
-        Some(p)
+        )))
     } else {
         None
     };
@@ -1420,6 +1489,15 @@ fn restore_with_loaded_chain(
     }
     if let Some(ref tcp_path) = tcp_reconnect_file_path {
         merged_env.push((ENV_TCP_RECONNECT_FILE.into(), tcp_path.display().to_string()));
+    }
+    if let Some(ref escrow_pipe) = opts.tcp_escrow_pipe {
+        merged_env.push((ENV_TCP_ESCROW_PIPE.into(), escrow_pipe.clone()));
+    }
+    if let Some(ref gpu_path) = gpu_shared_file_path {
+        merged_env.push((
+            ENV_GPU_SHARED_EXTENTS_FILE.into(),
+            gpu_path.display().to_string(),
+        ));
     }
     if let Some(tc) = tree_ctx {
         merged_env.push((ENV_TREE_THAW_EVENT.into(), tc.thaw_event_name.to_string()));
@@ -1487,6 +1565,9 @@ fn restore_with_loaded_chain(
         if let Some(ref p) = tcp_reconnect_file_path {
             let _ = fs::remove_file(p);
         }
+        if let Some(ref gp) = gpu_shared_file_path {
+            let _ = fs::remove_file(gp);
+        }
         bail!("unable to spawn collision-free child VA layout");
     };
 
@@ -1497,6 +1578,9 @@ fn restore_with_loaded_chain(
         } {
             if let Some(ref p) = tcp_reconnect_file_path {
                 let _ = fs::remove_file(p);
+            }
+            if let Some(ref gp) = gpu_shared_file_path {
+                let _ = fs::remove_file(gp);
             }
             return Err(e);
         }
@@ -1981,9 +2065,113 @@ fn restore_with_loaded_chain(
             if let Some(ref p) = tcp_reconnect_file_path {
                 let _ = fs::remove_file(p);
             }
+            if let Some(ref gp) = gpu_shared_file_path {
+                let _ = fs::remove_file(gp);
+            }
             return Err(e);
         }
     };
+
+    if let (Some(ref escrow_pipe), Some(ref tcp_path)) =
+        (&opts.tcp_escrow_pipe, &tcp_reconnect_file_path)
+    {
+        if !escrow_wanted_sockets.is_empty() {
+            let wanted_len = escrow_wanted_sockets.len();
+            let dup_res = send_escrow_control_rpc(
+                escrow_pipe,
+                &EscrowControlReq::DuplicateForRestore {
+                    target_pid: child.pid,
+                    wanted_sockets: escrow_wanted_sockets,
+                },
+            );
+            match dup_res {
+                Ok(EscrowControlResp::DuplicatedForRestore { items }) => {
+                    if items.len() != wanted_len {
+                        unsafe {
+                            let _ = TerminateProcess(child.h_process, 1);
+                        }
+                        let _ = fs::remove_file(&fidelity_report_path);
+                        let _ = fs::remove_file(tcp_path);
+                        if let Some(ref gp) = gpu_shared_file_path {
+                            let _ = fs::remove_file(gp);
+                        }
+                        bail!(
+                            "TCP socket escrow returned {} of {} required sockets",
+                            items.len(),
+                            wanted_len
+                        );
+                    }
+                    for (sock_h, _src_pid, _src_sock, proto_info_bytes) in items {
+                        tcp_directives.retain(|d| d.socket_handle != sock_h);
+                        tcp_directives.push(TcpReconnectDirective {
+                            socket_handle: sock_h,
+                            action: TcpReconnectAction::AdoptEscrowedProtocolInfo {
+                                proto_info_bytes,
+                            },
+                        });
+                    }
+                    if let Err(e) = fs::write(tcp_path, serde_json::to_vec(&tcp_directives)?) {
+                        unsafe {
+                            let _ = TerminateProcess(child.h_process, 1);
+                        }
+                        let _ = fs::remove_file(&fidelity_report_path);
+                        let _ = fs::remove_file(tcp_path);
+                        if let Some(ref gp) = gpu_shared_file_path {
+                            let _ = fs::remove_file(gp);
+                        }
+                        return Err(e.into());
+                    }
+                }
+                Ok(EscrowControlResp::Error(msg)) => {
+                    unsafe {
+                        let _ = TerminateProcess(child.h_process, 1);
+                    }
+                    let _ = fs::remove_file(&fidelity_report_path);
+                    let _ = fs::remove_file(tcp_path);
+                    if let Some(ref gp) = gpu_shared_file_path {
+                        let _ = fs::remove_file(gp);
+                    }
+                    bail!("TCP socket escrow DuplicateForRestore failed: {msg}");
+                }
+                Ok(other) => {
+                    unsafe {
+                        let _ = TerminateProcess(child.h_process, 1);
+                    }
+                    let _ = fs::remove_file(&fidelity_report_path);
+                    let _ = fs::remove_file(tcp_path);
+                    if let Some(ref gp) = gpu_shared_file_path {
+                        let _ = fs::remove_file(gp);
+                    }
+                    bail!("unexpected TCP socket escrow response: {other:?}");
+                }
+                Err(e) => {
+                    unsafe {
+                        let _ = TerminateProcess(child.h_process, 1);
+                    }
+                    let _ = fs::remove_file(&fidelity_report_path);
+                    let _ = fs::remove_file(tcp_path);
+                    if let Some(ref gp) = gpu_shared_file_path {
+                        let _ = fs::remove_file(gp);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    if let (Some(ref broker), Some(ref gp)) = (&opts.gpu_weight_broker, &gpu_shared_file_path) {
+        if let Err(e) = broker.write_specs_for_child(child.h_process, gp) {
+            unsafe {
+                let _ = TerminateProcess(child.h_process, 1);
+            }
+            let _ = fs::remove_file(&fidelity_report_path);
+            if let Some(ref p) = tcp_reconnect_file_path {
+                let _ = fs::remove_file(p);
+            }
+            let _ = fs::remove_file(gp);
+            return Err(e);
+        }
+    }
 
     if opts.restore_console {
         if let Some(ref cs) = leaf.metadata.console_state {
@@ -1999,6 +2187,9 @@ fn restore_with_loaded_chain(
         if let Some(ref p) = tcp_reconnect_file_path {
             let _ = fs::remove_file(p);
         }
+        if let Some(ref gp) = gpu_shared_file_path {
+            let _ = fs::remove_file(gp);
+        }
         return Err(e);
     }
 
@@ -2011,6 +2202,33 @@ fn restore_with_loaded_chain(
     let _ = fs::remove_file(&fidelity_report_path);
     if let Some(ref p) = tcp_reconnect_file_path {
         let _ = fs::remove_file(p);
+    }
+    if let Some(ref gp) = gpu_shared_file_path {
+        let _ = fs::remove_file(gp);
+    }
+
+    if let Some(ref gpu_err) = inproc_rep.gpu_restore_error {
+        unsafe {
+            let _ = TerminateProcess(child.h_process, 1);
+        }
+        bail!("CUDA GPU restore failed in child pid={}: {gpu_err}", child.pid);
+    }
+    if let Some(ref broker) = opts.gpu_weight_broker {
+        if broker.shared_weights_bytes > 0
+            && (inproc_rep.gpu_shared_imported_bytes != broker.shared_weights_bytes
+                || inproc_rep.gpu_shared_imported_extents == 0)
+        {
+            unsafe {
+                let _ = TerminateProcess(child.h_process, 1);
+            }
+            bail!(
+                "shared CUDA VRAM import mismatch in child pid={}: imported {} bytes across {} extents, expected {} bytes",
+                child.pid,
+                inproc_rep.gpu_shared_imported_bytes,
+                inproc_rep.gpu_shared_imported_extents,
+                broker.shared_weights_bytes
+            );
+        }
     }
 
     for slot in inproc_rep
@@ -2093,6 +2311,15 @@ fn restore_with_loaded_chain(
         handles_restored: handle_fidelity.exact_restored,
         handle_fidelity,
         threads_restored: leaf.metadata.threads.len(),
+        cuda_gpu_restored: leaf.metadata.gpu_state.is_some(),
+        gpu_extents_restored: leaf
+            .metadata
+            .gpu_state
+            .as_ref()
+            .map(|g| g.extents.len())
+            .unwrap_or(0),
+        gpu_shared_imported_bytes: inproc_rep.gpu_shared_imported_bytes,
+        gpu_shared_imported_extents: inproc_rep.gpu_shared_imported_extents,
         elapsed_ms,
     };
 
@@ -2119,10 +2346,32 @@ pub fn fork_branches_from_image(
     let leaf = &chain.last().unwrap().image;
     let image_id = ntcr_format::hex_digest(&leaf.header.image_id);
 
+    let broker_opt = if specs.len() > 1
+        && leaf
+            .metadata
+            .gpu_state
+            .as_ref()
+            .map(|g| g.extents.iter().any(|e| e.immutable_sealed))
+            .unwrap_or(false)
+    {
+        let pairs: Vec<(PathBuf, VerifiedImage)> = chain
+            .iter()
+            .map(|e| (e.path.clone(), e.image.clone()))
+            .collect();
+        GpuWeightBroker::try_from_chain(&pairs)?.map(std::sync::Arc::new)
+    } else {
+        None
+    };
+    let gpu_shared_weights_bytes = broker_opt
+        .as_ref()
+        .map(|b| b.shared_weights_bytes)
+        .unwrap_or(0);
+
     let spawn_results: Vec<Result<(ForkBranchResult, usize)>> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(specs.len());
         for spec in specs {
             let chain_ref = &chain;
+            let broker_clone = broker_opt.clone();
             handles.push(s.spawn(move || -> Result<(ForkBranchResult, usize)> {
                 let ropts = RestoreOptions {
                     image_path: image_path.to_path_buf(),
@@ -2138,6 +2387,8 @@ pub fn fork_branches_from_image(
                     strict_fidelity: false,
                     virtualize_pid: false,
                     tcp_proxy_pipe: None,
+                    tcp_escrow_pipe: None,
+                    gpu_weight_broker: broker_clone,
                     restore_console: false,
                 };
                 let (receipt, h_proc) = restore_with_loaded_chain(chain_ref, &ropts, None)?;
@@ -2185,6 +2436,7 @@ pub fn fork_branches_from_image(
         return Err(err);
     }
 
+    drop(broker_opt);
     let total_spawn_elapsed_ms = t0.elapsed().as_millis() as u64;
 
     if let Some(timeout_ms) = wait_for_completion_ms {
@@ -2220,6 +2472,7 @@ pub fn fork_branches_from_image(
         branch_count: branches.len(),
         section_load_ms,
         total_spawn_elapsed_ms,
+        gpu_shared_weights_bytes,
         branches,
     })
 }

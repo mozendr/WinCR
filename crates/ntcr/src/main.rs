@@ -5,6 +5,7 @@ use ntcr_engine::capture::{checkpoint_process, checkpoint_tree, predump_process}
 use ntcr_engine::restore::{
     fork_branches_from_image, restore_from_image, restore_tree_full, BranchSpec, RestoreOptions,
 };
+use ntcr_engine::tcp_escrow::run_tcp_socket_escrow_blocking;
 use ntcr_engine::tcp_proxy::run_tcp_stream_proxy_blocking;
 use ntcr_engine::{launch_instrumented, locate_runtime_dll, write_receipt_atomic};
 use ntcr_format::{hex_digest, load_and_verify};
@@ -95,6 +96,8 @@ enum Commands {
         #[arg(long)]
         tcp_proxy_pipe: Option<String>,
         #[arg(long)]
+        tcp_escrow_pipe: Option<String>,
+        #[arg(long)]
         restore_console: bool,
         #[arg(long)]
         wait_ms: Option<u32>,
@@ -115,6 +118,10 @@ enum Commands {
         listen: String,
         #[arg(long)]
         target: String,
+        #[arg(long)]
+        ctl_pipe: String,
+    },
+    Escrow {
         #[arg(long)]
         ctl_pipe: String,
     },
@@ -315,7 +322,22 @@ fn main() -> Result<()> {
                     "shared_sections": verified.metadata.shared_sections.len(),
                     "shared_section_views": verified.metadata.shared_section_views.len(),
                     "has_console_state": verified.metadata.console_state.is_some(),
+                    "has_cuda_gpu": verified.metadata.gpu_state.is_some(),
                 },
+                "gpu_state": verified.metadata.gpu_state.as_ref().map(|g| serde_json::json!({
+                    "device_name": g.device_name,
+                    "compute_capability": format!("{}.{}", g.compute_major, g.compute_minor),
+                    "driver_version": g.driver_version,
+                    "vmm_granularity": g.vmm_granularity,
+                    "contexts": g.contexts.len(),
+                    "extents": g.extents.len(),
+                    "suballocations": g.suballocations.len(),
+                    "modules": g.modules.len(),
+                    "streams": g.streams.len(),
+                    "events": g.events.len(),
+                    "dtoh_bytes_transferred": g.dtoh_bytes_transferred,
+                    "immutable_bytes_skipped_dtoh": g.immutable_bytes_skipped_dtoh,
+                })),
                 "incremental_parent": verified.metadata.incremental_parent,
                 "handles": verified.metadata.handles,
             });
@@ -330,6 +352,7 @@ fn main() -> Result<()> {
             strict_fidelity,
             virtualize_pid,
             tcp_proxy_pipe,
+            tcp_escrow_pipe,
             restore_console,
             wait_ms,
             receipt,
@@ -349,6 +372,8 @@ fn main() -> Result<()> {
                 strict_fidelity,
                 virtualize_pid,
                 tcp_proxy_pipe,
+                tcp_escrow_pipe,
+                gpu_weight_broker: None,
                 restore_console,
             })?;
             let mut exit_code = None;
@@ -386,6 +411,9 @@ fn main() -> Result<()> {
             ctl_pipe,
         } => {
             run_tcp_stream_proxy_blocking(&listen, &target, &ctl_pipe)?;
+        }
+        Commands::Escrow { ctl_pipe } => {
+            run_tcp_socket_escrow_blocking(&ctl_pipe)?;
         }
         Commands::Fork {
             image,
