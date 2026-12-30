@@ -33,7 +33,9 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, CreatePipe, DisconnectNamedPipe, PIPE_READMODE_BYTE,
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
-use windows::Win32::System::Threading::{GetCurrentThreadId, Sleep};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, Sleep, THREAD_PRIORITY_ABOVE_NORMAL,
+};
 
 static CONTROL_TID: AtomicU32 = AtomicU32::new(0);
 
@@ -332,7 +334,12 @@ fn build_snapshot(drain_iocp: bool, epoch_override: Option<u64>) -> RuntimeState
         unsafe { snapshot_arena_extents() };
     let bootstrap_chunks = unsafe { snapshot_live_process_heap_chunks() };
     let (frozen_native_heaps, frozen_heap_ranges) = snapshot_frozen_heap_metadata();
-    let excluded_mirror_ranges = snapshot_mirror_mapped_ranges();
+    let mut excluded_mirror_ranges = snapshot_mirror_mapped_ranges();
+    for rng in crate::cuda::snapshot_active_vmm_va_ranges() {
+        if !excluded_mirror_ranges.contains(&rng) {
+            excluded_mirror_ranges.push(rng);
+        }
+    }
     let crt_layouts = snapshot_cached_crt_layouts();
     let process_cookie = canonical_process_cookie();
     let (sync_objects, tracked_worker_tids) = snapshot_ledger();
@@ -411,6 +418,7 @@ fn build_snapshot(drain_iocp: bool, epoch_override: Option<u64>) -> RuntimeState
 
 unsafe extern "system" fn control_loop(_param: *mut c_void) -> u32 {
     let _guard = ReentrancyGuard::force_enter();
+    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     let pid = real_current_pid_fast();
     CONTROL_TID.store(GetCurrentThreadId(), Ordering::Release);
     let _ = discover_local_crt_layouts();

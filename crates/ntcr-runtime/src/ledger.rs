@@ -6,8 +6,8 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{SetLastError, WIN32_ERROR};
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::Foundation::{CloseHandle, SetLastError, WIN32_ERROR};
+use windows::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_ACCESS_RIGHTS};
 
 #[link(name = "ntdll")]
 extern "system" {
@@ -252,6 +252,57 @@ pub fn parked_or_waiting_worker_count() -> u32 {
     distinct_quiesced_workers_status().0
 }
 
+unsafe fn prune_and_snapshot_live_worker_tids() -> Vec<u32> {
+    let mut dead_tids: Vec<u32> = Vec::new();
+    let live: Vec<u32> = if let Ok(mut g) = WORKER_TIDS.lock() {
+        g.retain(|&tid| {
+            if tid == 0 {
+                return false;
+            }
+            if is_tid_in_table(tid, &PARKED_TID_TABLE) || is_tid_in_table(tid, &WAITING_TID_TABLE) {
+                return true;
+            }
+            let Ok(th) = OpenThread(THREAD_ACCESS_RIGHTS(0x0010_0800), false, tid) else {
+                dead_tids.push(tid);
+                return false;
+            };
+            let wait_ptr = ORIG_NT_WAIT_SINGLE.load(Ordering::Acquire);
+            let wst = if !wait_ptr.is_null() {
+                let orig_wait: NtWaitForSingleObjectFn = std::mem::transmute(wait_ptr);
+                let mut zero_rel: i64 = 0;
+                orig_wait(th.0, 0, &mut zero_rel)
+            } else {
+                0x0000_0102
+            };
+            let close_ptr = ORIG_NT_CLOSE.load(Ordering::Acquire);
+            if !close_ptr.is_null() {
+                let orig_close: NtCloseFn = std::mem::transmute(close_ptr);
+                let _ = orig_close(th.0);
+            } else {
+                let _ = CloseHandle(th);
+            }
+            if wst == 0 {
+                dead_tids.push(tid);
+                false
+            } else {
+                true
+            }
+        });
+        g.clone()
+    } else {
+        Vec::new()
+    };
+    for dead in dead_tids {
+        let vtid = crate::iocp::translate_real_tid_to_virtual(dead);
+        crate::arena::invalidate_nv_bg_tid_cache(dead);
+        if vtid != dead {
+            crate::arena::invalidate_nv_bg_tid_cache(vtid);
+        }
+        crate::cuda::purge_exited_thread_ctx_stack(dead, vtid);
+    }
+    live
+}
+
 pub fn distinct_quiesced_workers_status() -> (u32, bool) {
     let _guard = ReentrancyGuard::force_enter();
     std::sync::atomic::fence(Ordering::SeqCst);
@@ -261,10 +312,7 @@ pub fn distinct_quiesced_workers_status() -> (u32, bool) {
         || main_tid == ctl_tid
         || is_tid_in_table(main_tid, &PARKED_TID_TABLE)
         || is_tid_in_table(main_tid, &WAITING_TID_TABLE);
-    let tids: Vec<u32> = WORKER_TIDS
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let tids = unsafe { prune_and_snapshot_live_worker_tids() };
     if tids.is_empty() {
         return (0, main_ok);
     }
@@ -295,10 +343,7 @@ pub fn distinct_parked_workers_status() -> (u32, bool) {
         && (main_tid == 0
             || main_tid == ctl_tid
             || is_tid_in_table(main_tid, &PARKED_TID_TABLE));
-    let tids: Vec<u32> = WORKER_TIDS
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let tids = unsafe { prune_and_snapshot_live_worker_tids() };
     if tids.is_empty() {
         return (0, main_ok);
     }
@@ -560,13 +605,19 @@ pub unsafe extern "system" fn hook_nt_wait_for_single_object(
                 }
                 return st;
             }
-            let mut remaining_100ns = -raw_to;
+            let total_ns = raw_to.unsigned_abs().saturating_mul(100);
+            let deadline = Instant::now() + Duration::from_nanos(total_ns);
             let slice_100ns: i64 = 200_000;
-            while remaining_100ns > 0 {
+            loop {
                 if !in_select_poll && is_quiesce_requested() {
                     check_quiesce_barrier();
                 }
-                let step = remaining_100ns.min(slice_100ns);
+                let now = Instant::now();
+                if now >= deadline {
+                    return 0x0000_0102;
+                }
+                let rem_100ns = (((deadline - now).as_nanos() / 100) as i64).max(1);
+                let step = rem_100ns.min(slice_100ns);
                 let mut rel = -step;
                 let pid_before = real_current_pid_fast();
                 let st = call_orig_nt_wait_single(handle, alertable, &mut rel);
@@ -577,16 +628,11 @@ pub unsafe extern "system" fn hook_nt_wait_for_single_object(
                     }
                     continue;
                 }
-                if st == 0x0000_0102 {
-                    remaining_100ns -= step;
-                    continue;
-                }
-                if st == 0x0000_0101 {
+                if st == 0x0000_0102 || st == 0x0000_0101 {
                     continue;
                 }
                 return st;
             }
-            0x0000_0102
         } else {
             let slice_100ns: i64 = 200_000;
             loop {
@@ -651,13 +697,19 @@ pub unsafe extern "system" fn hook_nt_wait_for_multiple_objects(
                 }
                 return st;
             }
-            let mut remaining_100ns = -raw_to;
+            let total_ns = raw_to.unsigned_abs().saturating_mul(100);
+            let deadline = Instant::now() + Duration::from_nanos(total_ns);
             let slice_100ns: i64 = 200_000;
-            while remaining_100ns > 0 {
+            loop {
                 if !in_select_poll && is_quiesce_requested() {
                     check_quiesce_barrier();
                 }
-                let step = remaining_100ns.min(slice_100ns);
+                let now = Instant::now();
+                if now >= deadline {
+                    return 0x0000_0102;
+                }
+                let rem_100ns = (((deadline - now).as_nanos() / 100) as i64).max(1);
+                let step = rem_100ns.min(slice_100ns);
                 let mut rel = -step;
                 let pid_before = real_current_pid_fast();
                 let st = call_orig_nt_wait_multi(count, handles, wait_type, alertable, &mut rel);
@@ -667,16 +719,11 @@ pub unsafe extern "system" fn hook_nt_wait_for_multiple_objects(
                     }
                     continue;
                 }
-                if st == 0x0000_0102 {
-                    remaining_100ns -= step;
-                    continue;
-                }
-                if st == 0x0000_0101 {
+                if st == 0x0000_0102 || st == 0x0000_0101 {
                     continue;
                 }
                 return st;
             }
-            0x0000_0102
         } else {
             let slice_100ns: i64 = 200_000;
             loop {
@@ -737,13 +784,19 @@ pub unsafe extern "system" fn hook_nt_delay_execution(
             }
             return s;
         }
-        let mut remaining_100ns = -raw;
+        let total_ns = raw.unsigned_abs().saturating_mul(100);
+        let deadline = Instant::now() + Duration::from_nanos(total_ns);
         let slice_100ns: i64 = 200_000;
-        while remaining_100ns > 0 {
+        loop {
             if is_quiesce_requested() {
                 check_quiesce_barrier();
             }
-            let step = remaining_100ns.min(slice_100ns);
+            let now = Instant::now();
+            if now >= deadline {
+                return 0;
+            }
+            let rem_100ns = (((deadline - now).as_nanos() / 100) as i64).max(1);
+            let step = rem_100ns.min(slice_100ns);
             let mut rel = -step;
             let pid_before = real_current_pid_fast();
             let s = call_orig_nt_delay_exec(alertable, &mut rel);
@@ -759,12 +812,23 @@ pub unsafe extern "system" fn hook_nt_delay_execution(
             if s < 0 {
                 return s;
             }
-            remaining_100ns -= step;
         }
-        0
     })();
     check_quiesce_barrier();
     st
+}
+
+#[inline]
+fn load_orig_or_fallback(
+    primary: &AtomicPtr<c_void>,
+    fallback: &AtomicPtr<c_void>,
+) -> *mut c_void {
+    let p = primary.load(Ordering::Acquire);
+    if !p.is_null() {
+        p
+    } else {
+        fallback.load(Ordering::Acquire)
+    }
 }
 
 #[inline]
@@ -780,7 +844,7 @@ fn is_special_win32_wait_handle(h: *mut c_void) -> bool {
 
 pub unsafe extern "system" fn hook_sleep_ex(dw_milliseconds: u32, b_alertable: i32) -> u32 {
     if !LEDGER_ACTIVE.load(Ordering::Acquire) || is_in_reentrancy() {
-        let ptr = ORIG_SLEEP_EX_KBASE.load(Ordering::Acquire);
+        let ptr = load_orig_or_fallback(&ORIG_SLEEP_EX_KBASE, &ORIG_SLEEP_EX_K32);
         if !ptr.is_null() {
             let orig: Win32SleepExFn = std::mem::transmute(ptr);
             return orig(dw_milliseconds, b_alertable);
@@ -802,7 +866,7 @@ pub unsafe extern "system" fn hook_sleep_ex(dw_milliseconds: u32, b_alertable: i
 
 pub unsafe extern "system" fn hook_sleep(dw_milliseconds: u32) {
     if !LEDGER_ACTIVE.load(Ordering::Acquire) || is_in_reentrancy() {
-        let ptr = ORIG_SLEEP_KBASE.load(Ordering::Acquire);
+        let ptr = load_orig_or_fallback(&ORIG_SLEEP_KBASE, &ORIG_SLEEP_K32);
         if !ptr.is_null() {
             let orig: Win32SleepFn = std::mem::transmute(ptr);
             orig(dw_milliseconds);
@@ -821,7 +885,7 @@ pub unsafe extern "system" fn hook_wait_for_single_object_ex(
         || is_in_reentrancy()
         || is_special_win32_wait_handle(handle)
     {
-        let ptr = ORIG_WAIT_SINGLE_EX_KBASE.load(Ordering::Acquire);
+        let ptr = load_orig_or_fallback(&ORIG_WAIT_SINGLE_EX_KBASE, &ORIG_WAIT_SINGLE_EX_K32);
         if !ptr.is_null() {
             let orig: Win32WaitSingleExFn = std::mem::transmute(ptr);
             return orig(handle, dw_milliseconds, b_alertable);
@@ -851,7 +915,7 @@ pub unsafe extern "system" fn hook_wait_for_single_object(
         || is_in_reentrancy()
         || is_special_win32_wait_handle(handle)
     {
-        let ptr = ORIG_WAIT_SINGLE_KBASE.load(Ordering::Acquire);
+        let ptr = load_orig_or_fallback(&ORIG_WAIT_SINGLE_KBASE, &ORIG_WAIT_SINGLE_K32);
         if !ptr.is_null() {
             let orig: Win32WaitSingleFn = std::mem::transmute(ptr);
             return orig(handle, dw_milliseconds);
@@ -877,7 +941,7 @@ pub unsafe extern "system" fn hook_wait_for_multiple_objects_ex(
         }
     }
     if !LEDGER_ACTIVE.load(Ordering::Acquire) || is_in_reentrancy() || any_special {
-        let ptr = ORIG_WAIT_MULTI_EX_KBASE.load(Ordering::Acquire);
+        let ptr = load_orig_or_fallback(&ORIG_WAIT_MULTI_EX_KBASE, &ORIG_WAIT_MULTI_EX_K32);
         if !ptr.is_null() {
             let orig: Win32WaitMultiExFn = std::mem::transmute(ptr);
             return orig(n_count, lp_handles, b_wait_all, dw_milliseconds, b_alertable);
@@ -1009,6 +1073,13 @@ pub fn register_restored_worker_tid(tid: u32) {
         if !g.contains(&tid) {
             g.push(tid);
         }
+    }
+}
+
+pub fn unregister_exited_worker_tid(tid: u32, alt_tid: u32) {
+    let _guard = ReentrancyGuard::force_enter();
+    if let Ok(mut g) = WORKER_TIDS.lock() {
+        g.retain(|&x| x != tid && x != alt_tid);
     }
 }
 

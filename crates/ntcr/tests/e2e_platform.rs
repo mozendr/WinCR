@@ -2214,7 +2214,7 @@ fn zero_drop_external_tcp_client_across_nodejs_crash_and_periodic_timer_fidelity
     assert_eq!(
         r3_rewound["seq"].as_u64(),
         Some(3),
-        "state must rewind to checkpointed seq=2 -> next=3"
+        "state must rewind to checkpointed seq=2 then next=3"
     );
     assert_eq!(r3_rewound["cmd"].as_str(), Some("SENT_WHILE_BACKEND_DEAD"));
 
@@ -4344,17 +4344,34 @@ fn core_live_migration_cross_build_substrate_exports_and_win32_boundary_park() {
     let script_code = [
         "import ctypes, json, pathlib, threading, time",
         "k32 = ctypes.windll.kernel32",
+        "ntdll = ctypes.windll.ntdll",
         "k32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]",
         "k32.GetModuleHandleW.restype = ctypes.c_void_p",
         "k32.GetProcAddress.argtypes = [ctypes.c_void_p, ctypes.c_char_p]",
         "k32.GetProcAddress.restype = ctypes.c_void_p",
         "k32.LoadLibraryW.argtypes = [ctypes.c_wchar_p]",
         "k32.LoadLibraryW.restype = ctypes.c_void_p",
+        "k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32]",
+        "k32.VirtualAlloc.restype = ctypes.c_void_p",
+        "k32.CreatePipe.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint32]",
+        "k32.CreatePipe.restype = ctypes.c_int",
+        "k32.SetNamedPipeHandleState.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p, ctypes.c_void_p]",
+        "k32.SetNamedPipeHandleState.restype = ctypes.c_int",
+        "k32.ReadFile.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p]",
+        "k32.ReadFile.restype = ctypes.c_int",
+        "k32.CloseHandle.argtypes = [ctypes.c_void_p]",
+        "ntdll.RtlEncodePointer.argtypes = [ctypes.c_void_p]",
+        "ntdll.RtlEncodePointer.restype = ctypes.c_void_p",
+        "ntdll.RtlDecodePointer.argtypes = [ctypes.c_void_p]",
+        "ntdll.RtlDecodePointer.restype = ctypes.c_void_p",
         "h_k32 = k32.GetModuleHandleW('kernel32.dll')",
         "h_bcp = k32.LoadLibraryW('bcryptprimitives.dll')",
         "raw_tick = int(k32.GetProcAddress(h_k32, b'GetTickCount64'))",
         "raw_prng = int(k32.GetProcAddress(h_bcp, b'ProcessPrng'))",
         "holder = (ctypes.c_uint64 * 3)(raw_tick, raw_prng, 0)",
+        "fixed_va = int(k32.VirtualAlloc(ctypes.c_void_p(0x0000002800000000), 65536, 0x3000, 0x04) or 0)",
+        "if fixed_va != 0:",
+        "    ctypes.c_uint64.from_address(fixed_va).value = 0xCAFEBABE12345678",
         "init_pid = int(k32.GetCurrentProcessId())",
         "state = {'beats': 0, 'stop': False, 'worker_pid': 0}",
         "def bg():",
@@ -4372,6 +4389,24 @@ fn core_live_migration_cross_build_substrate_exports_and_win32_boundary_park() {
         "    time.sleep(0.015)",
         "state['stop'] = True",
         "th.join(timeout=5.0)",
+        "fresh_tick = int(k32.GetProcAddress(k32.GetModuleHandleW('kernel32.dll'), b'GetTickCount64'))",
+        "post_probe = (fresh_tick - 0x0000000140000000) & 0xFFFFFFFFFFFFFFFF",
+        "post_enc = int(ntdll.RtlEncodePointer(ctypes.c_void_p(post_probe)))",
+        "post_dec = int(ntdll.RtlDecodePointer(ctypes.c_void_p(post_enc)))",
+        "pr = ctypes.c_void_p()",
+        "pw = ctypes.c_void_p()",
+        "nowait_fast = False",
+        "if k32.CreatePipe(ctypes.byref(pr), ctypes.byref(pw), None, 4096) != 0:",
+        "    mode = ctypes.c_uint32(0x0001)",
+        "    k32.SetNamedPipeHandleState(pr, ctypes.byref(mode), None, None)",
+        "    rbuf = (ctypes.c_ubyte * 16)()",
+        "    rgot = ctypes.c_uint32(0)",
+        "    t_nw = time.perf_counter()",
+        "    rrc = k32.ReadFile(pr, rbuf, 16, ctypes.byref(rgot), None)",
+        "    nowait_fast = (rrc == 0 and (time.perf_counter() - t_nw) < 0.25)",
+        "    k32.CloseHandle(pr)",
+        "    k32.CloseHandle(pw)",
+        "fixed_canary_ok = (fixed_va == 0x0000002800000000 and ctypes.c_uint64.from_address(fixed_va).value == 0xCAFEBABE12345678)",
         "tick_fn = ctypes.WINFUNCTYPE(ctypes.c_uint64)(int(holder[0]))",
         "prng_fn = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t)(int(holder[1]))",
         "rnd = (ctypes.c_ubyte * 16)()",
@@ -4383,10 +4418,15 @@ fn core_live_migration_cross_build_substrate_exports_and_win32_boundary_park() {
         "    'worker_pid': state['worker_pid'],",
         "    'tick_ok': tick_val > 0,",
         "    'prng_ok': (prng_rc != 0 and any(int(b) != 0 for b in rnd)),",
+        "    'post_codec_exact': (post_dec == post_probe),",
+        "    'pipe_nowait_fast': nowait_fast,",
+        "    'fixed_vmm_window_cpu_ok': fixed_canary_ok,",
         "    'beats': state['beats'],",
         "}",
         "pathlib.Path('cb_done.tmp').write_text(json.dumps(out))",
         "pathlib.Path('cb_done.tmp').replace('cb_done.json')",
+        "while not pathlib.Path('cb.exit').exists():",
+        "    time.sleep(0.015)",
     ]
     .join("\n");
     fs::write(src_ws.join("cb_worker.py"), &script_code).unwrap();
@@ -4468,4 +4508,21 @@ fn core_live_migration_cross_build_substrate_exports_and_win32_boundary_park() {
     assert_eq!(done_v["worker_pid"].as_u64(), Some(dest_pid as u64));
     assert_eq!(done_v["tick_ok"].as_bool(), Some(true));
     assert_eq!(done_v["prng_ok"].as_bool(), Some(true));
+    assert_eq!(done_v["post_codec_exact"].as_bool(), Some(true));
+    assert_eq!(done_v["pipe_nowait_fast"].as_bool(), Some(true));
+    assert_eq!(done_v["fixed_vmm_window_cpu_ok"].as_bool(), Some(true));
+
+    let t_ckpt = Instant::now();
+    let post_ckpt = tmp.path().join("cb_post_worker_exit.ntcr");
+    let post_rec = checkpoint_process(dest_pid, &post_ckpt, None).unwrap();
+    assert_eq!(
+        post_rec.threads, 1,
+        "exited restored worker must be unregistered cleanly"
+    );
+    assert!(
+        t_ckpt.elapsed() < Duration::from_millis(250),
+        "post-worker-exit checkpoint must not stall on dead WORKER_TIDS entry (took {:?})",
+        t_ckpt.elapsed()
+    );
+    fs::write(dst_ws.join("cb.exit"), b"1").unwrap();
 }

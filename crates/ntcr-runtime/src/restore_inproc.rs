@@ -130,6 +130,7 @@ struct ShiftedSubstrateMod {
     same_binary: bool,
     export_fn_rvas: Vec<u32>,
     export_va_map: Vec<(u64, u64)>,
+    ambiguous_src_vas: HashSet<u64>,
     saved_named_exports: Vec<(u32, String)>,
 }
 
@@ -149,6 +150,14 @@ pub unsafe extern "system" fn rust_restored_worker_thread_exit(code: u32) -> ! {
     extern "system" {
         fn NtTerminateThread(ThreadHandle: *mut c_void, ExitStatus: i32) -> i32;
     }
+    let tid = GetCurrentThreadId();
+    let vtid = crate::iocp::translate_real_tid_to_virtual(tid);
+    crate::arena::invalidate_nv_bg_tid_cache(tid);
+    if vtid != tid {
+        crate::arena::invalidate_nv_bg_tid_cache(vtid);
+    }
+    crate::cuda::purge_exited_thread_ctx_stack(tid, vtid);
+    crate::ledger::unregister_exited_worker_tid(tid, vtid);
     let _ = NtTerminateThread(-2isize as *mut c_void, code as i32);
     std::process::abort()
 }
@@ -175,6 +184,22 @@ std::arch::global_asm!(
     "int3"
 );
 
+unsafe fn build_fresh_substrate_exports(fbase: u64) -> Option<FreshSubstrateExports> {
+    let fpe = inspect_local_pe_reloc_metadata(fbase)?;
+    let mut direct = HashMap::with_capacity(fpe.named_exports.len() + fpe.ordinal_exports.len());
+    for (ord, rva) in fpe.ordinal_exports {
+        direct.insert(format!("#{ord}"), fbase.saturating_add(rva as u64));
+    }
+    for (rva, sname) in fpe.named_exports {
+        direct.insert(sname, fbase.saturating_add(rva as u64));
+    }
+    let mut forwarded = HashMap::with_capacity(fpe.forwarded_exports.len());
+    for (sname, target) in fpe.forwarded_exports {
+        forwarded.insert(sname, target);
+    }
+    Some(FreshSubstrateExports { direct, forwarded })
+}
+
 unsafe fn resolve_fresh_export_symbol(
     mod_name_lower: &str,
     sym_name: &str,
@@ -195,23 +220,36 @@ unsafe fn resolve_fresh_export_symbol(
     } else {
         format!("{trimmed}.dll")
     };
-    let tbl_opt = if let Some(t) = tables_by_name.get(&norm) {
-        Some(t)
+    let transient_tbl: Option<FreshSubstrateExports>;
+    let tbl_ref: &FreshSubstrateExports = if let Some(t) = tables_by_name.get(&norm) {
+        t
     } else {
         let wide: Vec<u16> = std::ffi::OsStr::new(&norm)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        GetModuleHandleW(PCWSTR(wide.as_ptr()))
-            .ok()
-            .and_then(|hm| name_by_base.get(&(hm.0 as u64)))
+        let hm = match GetModuleHandleW(PCWSTR(wide.as_ptr())).ok() {
+            Some(h) => Some(h),
+            None => {
+                let _nv_guard = crate::arena::CudaDriverCallGuard::enter();
+                LoadLibraryW(PCWSTR(wide.as_ptr())).ok()
+            }
+        }?;
+        let mbase = hm.0 as u64;
+        if let Some(t) = name_by_base
+            .get(&mbase)
             .and_then(|real_name| tables_by_name.get(real_name))
+        {
+            t
+        } else {
+            transient_tbl = build_fresh_substrate_exports(mbase);
+            transient_tbl.as_ref()?
+        }
     };
-    let tbl = tbl_opt?;
-    if let Some(&va) = tbl.direct.get(sym_name) {
+    if let Some(&va) = tbl_ref.direct.get(sym_name) {
         return Some(va);
     }
-    if let Some(fwd) = tbl.forwarded.get(sym_name) {
+    if let Some(fwd) = tbl_ref.forwarded.get(sym_name) {
         if let Some((target_mod, target_sym)) = fwd.rsplit_once('.') {
             return resolve_fresh_export_symbol(
                 target_mod,
@@ -918,27 +956,6 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         .collect();
     register_restored_stack_ranges(&stack_ranges);
 
-    let mut highest_app_tls_slot: Option<u32> = None;
-    for tr in &leaf_img.metadata.threads {
-        for (si, &val) in tr.tls_slots.iter().enumerate() {
-            if resolve_restored_tls_value(val, 0, tr, &app_mod_ranges, &restored_va_ranges).is_some()
-            {
-                highest_app_tls_slot =
-                    Some(highest_app_tls_slot.map_or(si as u32, |cur| cur.max(si as u32)));
-            }
-        }
-    }
-    if let Some(target_max) = highest_app_tls_slot {
-        if target_max >= 48 {
-            for _ in 0..32 {
-                let idx = TlsAlloc();
-                if idx == TLS_OUT_OF_INDEXES || idx >= target_max {
-                    break;
-                }
-            }
-        }
-    }
-
     let mut fresh_export_tables: HashMap<String, FreshSubstrateExports> = HashMap::new();
     let mut fresh_name_by_base: HashMap<u64, String> = HashMap::new();
     for (bname, &fbase) in &fresh_by_name {
@@ -946,25 +963,12 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
             continue;
         }
         fresh_name_by_base.insert(fbase, bname.clone());
-        if let Some(fpe) = inspect_local_pe_reloc_metadata(fbase) {
-            let mut direct = HashMap::with_capacity(fpe.named_exports.len());
-            for (rva, sname) in fpe.named_exports {
-                direct.insert(sname, fbase.saturating_add(rva as u64));
-            }
-            let mut forwarded = HashMap::with_capacity(fpe.forwarded_exports.len());
-            for (sname, target) in fpe.forwarded_exports {
-                forwarded.insert(sname, target);
-            }
-            fresh_export_tables.insert(
-                bname.clone(),
-                FreshSubstrateExports {
-                    direct,
-                    forwarded,
-                },
-            );
+        if let Some(tbl) = build_fresh_substrate_exports(fbase) {
+            fresh_export_tables.insert(bname.clone(), tbl);
         }
     }
 
+    let mut missing_cross_build_exports: Option<String> = None;
     let mut shifted_substrates: Vec<ShiftedSubstrateMod> = Vec::new();
     let mut cross_build_export_pairs: Vec<(u64, u64)> = Vec::new();
     for saved_mod in &leaf_img.metadata.modules {
@@ -999,21 +1003,64 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
             continue;
         }
         let mut export_va_map: Vec<(u64, u64)> = Vec::new();
+        let mut ambiguous_src_vas: HashSet<u64> = HashSet::new();
         if !same_binary {
-            for (src_rva, sym_name) in &saved_mod.named_exports {
-                let src_va = saved_mod.base.saturating_add(*src_rva as u64);
-                if let Some(dst_va) = resolve_fresh_export_symbol(
-                    &saved_mod.basename_lower,
-                    sym_name,
-                    0,
-                    &fresh_export_tables,
-                    &fresh_name_by_base,
-                ) {
-                    export_va_map.push((src_va, dst_va));
-                    if src_va != dst_va {
-                        cross_build_export_pairs.push((src_va, dst_va));
+            if saved_mod.named_exports.is_empty()
+                && (!fresh_pe.named_exports.is_empty() || !fresh_pe.ordinal_exports.is_empty())
+                && missing_cross_build_exports.is_none()
+            {
+                missing_cross_build_exports = Some(format!(
+                    "cross-build substrate {} lacks saved export symbol metadata",
+                    saved_mod.basename_lower
+                ));
+            }
+            let mut idx = 0usize;
+            while idx < saved_mod.named_exports.len() {
+                let src_rva = saved_mod.named_exports[idx].0;
+                let src_va = saved_mod.base.saturating_add(src_rva as u64);
+                let mut end_idx = idx + 1;
+                while end_idx < saved_mod.named_exports.len()
+                    && saved_mod.named_exports[end_idx].0 == src_rva
+                {
+                    end_idx += 1;
+                }
+                let mut resolved_all: Vec<(&str, u64)> = Vec::new();
+                for (_, sym_name) in &saved_mod.named_exports[idx..end_idx] {
+                    if let Some(dst_va) = resolve_fresh_export_symbol(
+                        &saved_mod.basename_lower,
+                        sym_name,
+                        0,
+                        &fresh_export_tables,
+                        &fresh_name_by_base,
+                    ) {
+                        resolved_all.push((sym_name.as_str(), dst_va));
                     }
                 }
+                if !resolved_all.is_empty() {
+                    let first_dst = resolved_all[0].1;
+                    if resolved_all.iter().all(|&(_, d)| d == first_dst) {
+                        export_va_map.push((src_va, first_dst));
+                        if src_va != first_dst {
+                            cross_build_export_pairs.push((src_va, first_dst));
+                        }
+                    } else {
+                        let non_zw: Vec<u64> = resolved_all
+                            .iter()
+                            .filter(|&&(name, _)| !name.starts_with("Zw") && !name.starts_with('#'))
+                            .map(|&(_, d)| d)
+                            .collect();
+                        if !non_zw.is_empty() && non_zw.iter().all(|&d| d == non_zw[0]) {
+                            let canonical_dst = non_zw[0];
+                            export_va_map.push((src_va, canonical_dst));
+                            if src_va != canonical_dst {
+                                cross_build_export_pairs.push((src_va, canonical_dst));
+                            }
+                        } else {
+                            ambiguous_src_vas.insert(src_va);
+                        }
+                    }
+                }
+                idx = end_idx;
             }
             export_va_map.sort_unstable_by_key(|p| p.0);
             export_va_map.dedup_by_key(|p| p.0);
@@ -1027,6 +1074,7 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
             same_binary,
             export_fn_rvas: fresh_pe.export_fn_rvas,
             export_va_map,
+            ambiguous_src_vas,
             saved_named_exports: saved_mod.named_exports.clone(),
         });
     }
@@ -1036,8 +1084,28 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
 
     let mut early_reloc_report = InprocFidelityReport {
         substrate_modules_shifted: shifted_substrates.len(),
+        cross_build_error: missing_cross_build_exports,
         ..InprocFidelityReport::default()
     };
+    if early_reloc_report.cross_build_error.is_none()
+        && shifted_substrates.iter().any(|s| !s.same_binary)
+    {
+        'tls_chk: for tr in &leaf_img.metadata.threads {
+            for (si, &val) in tr.tls_slots.iter().enumerate().take(64) {
+                if (fresh_substrate_tls_low & (1u64 << si)) != 0
+                    && (saved_tls_low & (1u64 << si)) != 0
+                    && resolve_restored_tls_value(val, 0, tr, &app_mod_ranges, &restored_va_ranges)
+                        .is_some()
+                {
+                    early_reloc_report.cross_build_error = Some(format!(
+                        "cross-build TLS slot {si} overlaps destination OS DLL allocation on tid={}",
+                        tr.tid
+                    ));
+                    break 'tls_chk;
+                }
+            }
+        }
+    }
 
     let mut prepared_writes: Vec<PreparedImageWrite> = Vec::new();
     if let Some(ref priv_blob) = shm_priv_image_blob {
@@ -1074,13 +1142,19 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
     let protected_iat_spans = collect_protected_import_table_spans(&leaf_img, &fresh_by_name);
 
     if !shifted_substrates.is_empty() {
+        let empty_excl: HashSet<u64> = HashSet::new();
         let (w_hits, w_cb) = relocate_substrate_exports_in_writes(
             &mut prepared_writes,
             &shifted_substrates,
             &protected_iat_spans,
+            &mut early_reloc_report,
         );
-        let (r_hits, r_cb) =
-            relocate_substrate_exports_in_ranges(&non_stack_mem_ranges, &shifted_substrates);
+        let (r_hits, r_cb) = relocate_substrate_exports_in_ranges_excluding(
+            &non_stack_mem_ranges,
+            &shifted_substrates,
+            &empty_excl,
+            &mut early_reloc_report,
+        );
         early_reloc_report.export_fn_ptrs_relocated += w_hits + r_hits;
         early_reloc_report.cross_build_exports_rebound += w_cb + r_cb;
     }
@@ -1088,6 +1162,8 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
     preserve_and_rebind_pe_import_tables(
         &leaf_img,
         &fresh_by_name,
+        &fresh_export_tables,
+        &fresh_name_by_base,
         &shifted_substrates,
         &mut prepared_writes,
         &mut early_reloc_report,
@@ -1116,6 +1192,31 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         &shifted_substrates,
         &mut early_reloc_report,
     );
+    if !shifted_substrates.is_empty() {
+        let active_stack_frames: Vec<(u64, u64)> = leaf_img
+            .metadata
+            .threads
+            .iter()
+            .filter_map(|tr| {
+                let ctx = AlignedContext::from_bytes(&tr.context_bytes).ok()?;
+                let rsp = ctx.0.Rsp & !7;
+                (rsp >= 0x10000
+                    && tr.stack_base > rsp
+                    && (tr.stack_base - rsp) <= 4 * 1024 * 1024)
+                    .then_some((rsp, tr.stack_base))
+            })
+            .collect();
+        if !active_stack_frames.is_empty() {
+            let (s_hits, s_cb) = relocate_substrate_exports_in_ranges_excluding(
+                &active_stack_frames,
+                &shifted_substrates,
+                &unwound_stack_slots,
+                &mut early_reloc_report,
+            );
+            early_reloc_report.export_fn_ptrs_relocated += s_hits;
+            early_reloc_report.cross_build_exports_rebound += s_cb;
+        }
+    }
     if !rebased_mods.is_empty() {
         relocate_restored_memory_ranges_excluding(
             &stack_ranges,
@@ -2593,13 +2694,81 @@ fn remap_shifted_substrate_export_detailed(
 }
 
 #[inline]
+fn is_ambiguous_shifted_substrate_export(val: u64, shifted: &[ShiftedSubstrateMod]) -> Option<&str> {
+    for sub in shifted {
+        if !sub.same_binary
+            && val >= sub.old_base
+            && val < sub.old_end
+            && sub.ambiguous_src_vas.contains(&val)
+        {
+            return Some(sub.basename_lower.as_str());
+        }
+    }
+    None
+}
+
+#[inline]
 fn remap_shifted_substrate_export(val: u64, shifted: &[ShiftedSubstrateMod]) -> Option<u64> {
     remap_shifted_substrate_export_detailed(val, shifted).map(|(nv, _)| nv)
+}
+
+unsafe fn read_delay_import_int_symbol(
+    fresh_base: u64,
+    size_of_image: u64,
+    int_rva: u32,
+    slot_idx: usize,
+) -> Option<String> {
+    if int_rva == 0 {
+        return None;
+    }
+    let thunk_off = (int_rva as u64).checked_add((slot_idx as u64).checked_mul(8)?)?;
+    if thunk_off + 8 > size_of_image {
+        return None;
+    }
+    let thunk_va = fresh_base.saturating_add(thunk_off);
+    let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+    if VirtualQuery(
+        Some(thunk_va as usize as *const c_void),
+        &mut mbi,
+        std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+    ) == 0
+        || mbi.State != MEM_COMMIT
+        || (mbi.Protect.0 & (PAGE_GUARD.0 | PAGE_NOACCESS.0)) != 0
+    {
+        return None;
+    }
+    let thunk = *(thunk_va as *const u64);
+    if thunk == 0 {
+        return None;
+    }
+    if (thunk & (1u64 << 63)) != 0 {
+        return Some(format!("#{}", (thunk & 0xFFFF) as u32));
+    }
+    let name_va = if thunk >= fresh_base && thunk < fresh_base.saturating_add(size_of_image) {
+        thunk.saturating_add(2)
+    } else if thunk < size_of_image {
+        fresh_base.saturating_add(thunk).saturating_add(2)
+    } else {
+        return None;
+    };
+    let mod_end = fresh_base.saturating_add(size_of_image);
+    if name_va >= mod_end {
+        return None;
+    }
+    let max_len = (mod_end - name_va).min(260) as usize;
+    let slice = std::slice::from_raw_parts(name_va as usize as *const u8, max_len);
+    let nul_pos = slice.iter().position(|&b| b == 0)?;
+    if nul_pos == 0 {
+        return None;
+    }
+    std::str::from_utf8(&slice[..nul_pos]).ok().map(|s| s.to_string())
 }
 
 unsafe fn preserve_and_rebind_pe_import_tables(
     img: &VerifiedImage,
     fresh_by_name: &HashMap<String, u64>,
+    fresh_export_tables: &HashMap<String, FreshSubstrateExports>,
+    fresh_name_by_base: &HashMap<u64, String>,
     shifted_substrates: &[ShiftedSubstrateMod],
     writes: &mut [PreparedImageWrite],
     report: &mut InprocFidelityReport,
@@ -2643,6 +2812,9 @@ unsafe fn preserve_and_rebind_pe_import_tables(
                         if let Some(sub) = shifted_substrates.iter().find(|s| s.old_base == saved_h)
                         {
                             pw.bytes[rel..rel + 8].copy_from_slice(&sub.fresh_base.to_le_bytes());
+                        } else if saved_h != 0 && !fresh_name_by_base.contains_key(&saved_h) {
+                            let fresh_h = *(phmod_va as *const u64);
+                            pw.bytes[rel..rel + 8].copy_from_slice(&fresh_h.to_le_bytes());
                         }
                     }
                 }
@@ -2664,8 +2836,22 @@ unsafe fn preserve_and_rebind_pe_import_tables(
                                 let relocated = (saved_fn as i64 + sub.delta) as u64;
                                 pw.bytes[rel..rel + 8].copy_from_slice(&relocated.to_le_bytes());
                                 report.delay_iat_slots_handled += 1;
-                            } else if let Some(relocated) =
-                                remap_shifted_substrate_export(saved_fn, shifted_substrates)
+                            } else if let Some(relocated) = read_delay_import_int_symbol(
+                                fresh_base,
+                                pe.size_of_image,
+                                dl.int_rva,
+                                si,
+                            )
+                            .and_then(|sym| {
+                                resolve_fresh_export_symbol(
+                                    &dl.dll_name_lower,
+                                    &sym,
+                                    0,
+                                    fresh_export_tables,
+                                    fresh_name_by_base,
+                                )
+                            })
+                            .or_else(|| remap_shifted_substrate_export(saved_fn, shifted_substrates))
                             {
                                 pw.bytes[rel..rel + 8].copy_from_slice(&relocated.to_le_bytes());
                                 report.delay_iat_slots_handled += 1;
@@ -2727,6 +2913,7 @@ fn relocate_substrate_exports_in_writes(
     writes: &mut [PreparedImageWrite],
     shifted: &[ShiftedSubstrateMod],
     protected_spans: &[(usize, usize)],
+    report: &mut InprocFidelityReport,
 ) -> (usize, usize) {
     let mut hits = 0usize;
     let mut cb_hits = 0usize;
@@ -2741,6 +2928,14 @@ fn relocate_substrate_exports_in_writes(
                 continue;
             }
             let v = u64::from_le_bytes(chunk.try_into().unwrap());
+            if let Some(amb_mod) = is_ambiguous_shifted_substrate_export(v, shifted) {
+                if report.cross_build_error.is_none() {
+                    report.cross_build_error = Some(format!(
+                        "ambiguous ICF cross-build export pointer 0x{v:x} in {amb_mod}"
+                    ));
+                }
+                continue;
+            }
             if let Some((nv, is_cb)) = remap_shifted_substrate_export_detailed(v, shifted) {
                 if nv != v {
                     chunk.copy_from_slice(&nv.to_le_bytes());
@@ -2755,9 +2950,11 @@ fn relocate_substrate_exports_in_writes(
     (hits, cb_hits)
 }
 
-unsafe fn relocate_substrate_exports_in_ranges(
+unsafe fn relocate_substrate_exports_in_ranges_excluding(
     ranges: &[(u64, u64)],
     shifted: &[ShiftedSubstrateMod],
+    excluded_slots: &HashSet<u64>,
+    report: &mut InprocFidelityReport,
 ) -> (usize, usize) {
     if shifted.is_empty() {
         return (0, 0);
@@ -2797,14 +2994,24 @@ unsafe fn relocate_substrate_exports_in_ranges(
                         let mut page_has_hit = false;
                         let mut probe = p;
                         while probe < page_end {
-                            let v = *(probe as *const u64);
-                            if v >= min_s && v < max_e {
-                                if let Some((nv, _)) =
-                                    remap_shifted_substrate_export_detailed(v, shifted)
-                                {
-                                    if nv != v {
-                                        page_has_hit = true;
-                                        break;
+                            if !excluded_slots.contains(&probe) {
+                                let v = *(probe as *const u64);
+                                if v >= min_s && v < max_e {
+                                    if let Some(amb_mod) =
+                                        is_ambiguous_shifted_substrate_export(v, shifted)
+                                    {
+                                        if report.cross_build_error.is_none() {
+                                            report.cross_build_error = Some(format!(
+                                                "ambiguous ICF cross-build export pointer 0x{v:x} in {amb_mod}"
+                                            ));
+                                        }
+                                    } else if let Some((nv, _)) =
+                                        remap_shifted_substrate_export_detailed(v, shifted)
+                                    {
+                                        if nv != v {
+                                            page_has_hit = true;
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -2823,31 +3030,36 @@ unsafe fn relocate_substrate_exports_in_ranges(
                             {
                                 let mut w = p;
                                 while w < page_end {
-                                    let v = *(w as *const u64);
-                                    if v >= min_s && v < max_e {
-                                        if let Some((nv, is_cb)) =
-                                            remap_shifted_substrate_export_detailed(v, shifted)
-                                        {
-                                            if nv != v {
-                                                *(w as *mut u64) = nv;
-                                                hits += 1;
-                                                if is_cb {
-                                                    cb_hits += 1;
+                                    if !excluded_slots.contains(&w) {
+                                        let v = *(w as *const u64);
+                                        if v >= min_s && v < max_e {
+                                            if let Some(amb_mod) =
+                                                is_ambiguous_shifted_substrate_export(v, shifted)
+                                            {
+                                                if report.cross_build_error.is_none() {
+                                                    report.cross_build_error = Some(format!(
+                                                        "ambiguous ICF cross-build export pointer 0x{v:x} in {amb_mod}"
+                                                    ));
+                                                }
+                                            } else if let Some((nv, is_cb)) =
+                                                remap_shifted_substrate_export_detailed(v, shifted)
+                                            {
+                                                if nv != v {
+                                                    *(w as *mut u64) = nv;
+                                                    hits += 1;
+                                                    if is_cb {
+                                                        cb_hits += 1;
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                     w += 8;
                                 }
-                                let restore_prot = if old_prot == PAGE_READWRITE {
-                                    PAGE_WRITECOPY
-                                } else {
-                                    old_prot
-                                };
                                 let _ = VirtualProtect(
                                     page_base as *const c_void,
                                     0x1000,
-                                    restore_prot,
+                                    old_prot,
                                     &mut old_prot,
                                 );
                             }
@@ -2977,25 +3189,72 @@ unsafe fn unwind_relocate_threads_and_stack_cookies(
         Some((best_rva, chosen))
     }
 
+    let worker_orig_tids: HashSet<u32> = img
+        .metadata
+        .handles
+        .iter()
+        .filter_map(|h| match h.detail {
+            HandleDetail::WorkerThread {
+                target_original_tid,
+            } => Some(target_original_tid),
+            _ => None,
+        })
+        .collect();
+    let main_exit_thunk = asm_restored_main_thread_exit as *const () as usize as u64;
+    let worker_exit_thunk = asm_restored_worker_thread_exit as *const () as usize as u64;
+
     for (t_idx, tr) in img.metadata.threads.iter_mut().enumerate() {
         let Ok(mut ctx) = AlignedContext::from_bytes(&tr.context_bytes) else {
+            if has_cross_build && report.cross_build_error.is_none() {
+                report.cross_build_error = Some(format!(
+                    "failed decoding saved thread context on tid={}",
+                    tr.tid
+                ));
+            }
             continue;
         };
         if let Some(cb_sub) = find_cross_build_sub(ctx.0.Rip) {
             if tr.at_nt_syscall_ret {
+                let mut rsp_readable = false;
                 if ctx.0.Rsp >= 0x10000
                     && (tr.stack_base == 0 || ctx.0.Rsp + 8 <= tr.stack_base)
                     && (ctx.0.Rsp & 7) == 0
                 {
+                    let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                    if VirtualQuery(
+                        Some(ctx.0.Rsp as usize as *const c_void),
+                        &mut mbi,
+                        std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                    ) != 0
+                        && mbi.State == MEM_COMMIT
+                        && (mbi.Protect.0 & (PAGE_GUARD.0 | PAGE_NOACCESS.0)) == 0
+                    {
+                        let reg_end =
+                            (mbi.BaseAddress as u64).saturating_add(mbi.RegionSize as u64);
+                        rsp_readable = ctx.0.Rsp + 8 <= reg_end;
+                    }
+                }
+                if rsp_readable {
                     let ret_va = *(ctx.0.Rsp as *const u64);
                     ctx.0.Rip = ret_va;
                     ctx.0.Rsp = ctx.0.Rsp.wrapping_add(8);
+                    if let Some(caller_sub) = find_cross_build_sub(ctx.0.Rip) {
+                        if report.cross_build_error.is_none() {
+                            report.cross_build_error = Some(format!(
+                                "thread tid={} cross-build syscall return lands inside OS module {} at 0x{:x}",
+                                tr.tid, caller_sub.basename_lower, ctx.0.Rip
+                            ));
+                        }
+                        continue;
+                    }
                     report.substrate_rip_relocated += 1;
                 } else {
-                    report.cross_build_error = Some(format!(
-                        "invalid stack pointer 0x{:x} popping cross-build syscall on tid={}",
-                        ctx.0.Rsp, tr.tid
-                    ));
+                    if report.cross_build_error.is_none() {
+                        report.cross_build_error = Some(format!(
+                            "invalid stack pointer 0x{:x} popping cross-build syscall on tid={}",
+                            ctx.0.Rsp, tr.tid
+                        ));
+                    }
                     continue;
                 }
             } else if let Some(ref entry_sym) = tr.at_nt_syscall_entry {
@@ -3009,10 +3268,12 @@ unsafe fn unwind_relocate_threads_and_stack_cookies(
                     ctx.0.Rip = fresh_va;
                     report.substrate_rip_relocated += 1;
                 } else {
-                    report.cross_build_error = Some(format!(
-                        "unresolved cross-build syscall export {}!{} on tid={}",
-                        cb_sub.basename_lower, entry_sym, tr.tid
-                    ));
+                    if report.cross_build_error.is_none() {
+                        report.cross_build_error = Some(format!(
+                            "unresolved cross-build syscall export {}!{} on tid={}",
+                            cb_sub.basename_lower, entry_sym, tr.tid
+                        ));
+                    }
                     continue;
                 }
             } else if let Some(mapped_va) =
@@ -3021,10 +3282,12 @@ unsafe fn unwind_relocate_threads_and_stack_cookies(
                 ctx.0.Rip = mapped_va;
                 report.substrate_rip_relocated += 1;
             } else {
-                report.cross_build_error = Some(format!(
-                    "thread tid={} suspended inside cross-build OS module {} at 0x{:x}",
-                    tr.tid, cb_sub.basename_lower, ctx.0.Rip
-                ));
+                if report.cross_build_error.is_none() {
+                    report.cross_build_error = Some(format!(
+                        "thread tid={} suspended inside cross-build OS module {} at 0x{:x}",
+                        tr.tid, cb_sub.basename_lower, ctx.0.Rip
+                    ));
+                }
                 continue;
             }
         }
@@ -3037,7 +3300,16 @@ unsafe fn unwind_relocate_threads_and_stack_cookies(
         relocate_context_for_rebased_modules(&mut ctx.0, app_mod_ranges);
         if !shifted_substrates.is_empty() {
             let fix_sub = |reg: &mut u64, rep: &mut InprocFidelityReport| {
-                if let Some((nv, is_cb)) =
+                if let Some(amb_mod) =
+                    is_ambiguous_shifted_substrate_export(*reg, shifted_substrates)
+                {
+                    if rep.cross_build_error.is_none() {
+                        rep.cross_build_error = Some(format!(
+                            "ambiguous ICF cross-build register export 0x{:x} in {}",
+                            *reg, amb_mod
+                        ));
+                    }
+                } else if let Some((nv, is_cb)) =
                     remap_shifted_substrate_export_detailed(*reg, shifted_substrates)
                 {
                     if nv != *reg {
@@ -3069,20 +3341,32 @@ unsafe fn unwind_relocate_threads_and_stack_cookies(
 
         let rsp0 = ctx.0.Rsp;
         if tr.stack_base <= rsp0 || (tr.stack_base - rsp0) > 4 * 1024 * 1024 {
+            if has_cross_build && report.cross_build_error.is_none() {
+                report.cross_build_error = Some(format!(
+                    "invalid saved stack bounds rsp=0x{:x} base=0x{:x} on tid={}",
+                    rsp0, tr.stack_base, tr.tid
+                ));
+            }
             continue;
         }
         let low = rsp0 & !7;
         let high = tr.stack_base;
         let mut uctx = ctx.0;
-        let root_exit_thunk = if t_idx == 0 {
-            asm_restored_main_thread_exit as *const () as usize as u64
+        let is_main_thread = t_idx == 0 && !worker_orig_tids.contains(&tr.tid);
+        let root_exit_thunk = if is_main_thread {
+            main_exit_thunk
         } else {
-            asm_restored_worker_thread_exit as *const () as usize as u64
+            worker_exit_thunk
         };
+        let mut reached_terminal_root = false;
 
         for _ in 0..256 {
             let pc = uctx.Rip;
             let cur_rsp = uctx.Rsp;
+            if pc == 0 || cur_rsp == high || pc == main_exit_thunk || pc == worker_exit_thunk {
+                reached_terminal_root = true;
+                break;
+            }
             if pc < 0x10000 || cur_rsp < low || cur_rsp + 8 > high || (cur_rsp & 7) != 0 {
                 break;
             }
@@ -3097,14 +3381,12 @@ unsafe fn unwind_relocate_threads_and_stack_cookies(
                             (sname == "BaseThreadInitThunk" || sname == "RtlUserThreadStart")
                                 && rva.saturating_sub(er) < 0x120
                         })
-                        .unwrap_or(false)
-                        || ((cb_sub.basename_lower == "kernel32.dll"
-                            || cb_sub.basename_lower == "ntdll.dll")
-                            && high.saturating_sub(cur_rsp) <= 0xC00);
+                        .unwrap_or(false);
                     if is_root {
                         write_stack_u64_safe(cur_rsp, root_exit_thunk);
                         patched_slots.insert(cur_rsp);
                         report.substrate_return_slots_relocated += 1;
+                        reached_terminal_root = true;
                     } else if report.cross_build_error.is_none() {
                         report.cross_build_error = Some(format!(
                             "mid-stack cross-build return frame in {} at 0x{:x} on tid={}",
@@ -3170,6 +3452,14 @@ unsafe fn unwind_relocate_threads_and_stack_cookies(
                 if let Some(nv) = remap_rebased_qword(cur_val, app_mod_ranges) {
                     write_stack_u64_safe(slot_va, nv);
                     patched_slots.insert(slot_va);
+                } else if let Some(amb_mod) =
+                    is_ambiguous_shifted_substrate_export(cur_val, shifted_substrates)
+                {
+                    if report.cross_build_error.is_none() {
+                        report.cross_build_error = Some(format!(
+                            "ambiguous ICF cross-build stack export 0x{cur_val:x} in {amb_mod}"
+                        ));
+                    }
                 } else if let Some((nv, is_cb)) =
                     remap_shifted_substrate_export_detailed(cur_val, shifted_substrates)
                 {
@@ -3191,10 +3481,7 @@ unsafe fn unwind_relocate_threads_and_stack_cookies(
                         (sname == "BaseThreadInitThunk" || sname == "RtlUserThreadStart")
                             && rva.saturating_sub(er) < 0x120
                     })
-                    .unwrap_or(false)
-                    || ((cb_sub.basename_lower == "kernel32.dll"
-                        || cb_sub.basename_lower == "ntdll.dll")
-                        && high.saturating_sub(next_rsp) <= 0xC00);
+                    .unwrap_or(false);
                 if is_root {
                     let mut patched_ret = false;
                     if next_rsp >= low + 8 {
@@ -3215,6 +3502,12 @@ unsafe fn unwind_relocate_threads_and_stack_cookies(
                     }
                     if patched_ret {
                         report.substrate_return_slots_relocated += 1;
+                        reached_terminal_root = true;
+                    } else if report.cross_build_error.is_none() {
+                        report.cross_build_error = Some(format!(
+                            "unable to locate root return slot for {} at 0x{:x} on tid={}",
+                            cb_sub.basename_lower, raw_caller, tr.tid
+                        ));
                     }
                 } else if report.cross_build_error.is_none() {
                     let detail = classify_saved_sub_export(cb_sub, raw_caller)
@@ -3257,6 +3550,20 @@ unsafe fn unwind_relocate_threads_and_stack_cookies(
                 }
                 uctx.Rip = new_caller;
             }
+            if next_rsp == high
+                || uctx.Rip == 0
+                || uctx.Rip == main_exit_thunk
+                || uctx.Rip == worker_exit_thunk
+            {
+                reached_terminal_root = true;
+                break;
+            }
+        }
+        if has_cross_build && !reached_terminal_root && report.cross_build_error.is_none() {
+            report.cross_build_error = Some(format!(
+                "incomplete cross-build stack unwind on tid={} stopped at rip=0x{:x} rsp=0x{:x}",
+                tr.tid, uctx.Rip, uctx.Rsp
+            ));
         }
     }
     patched_slots
@@ -3374,15 +3681,10 @@ unsafe fn relocate_restored_memory_ranges_excluding(
                                     }
                                     w += 8;
                                 }
-                                let restore_prot = if old_prot == PAGE_READWRITE {
-                                    PAGE_WRITECOPY
-                                } else {
-                                    old_prot
-                                };
                                 let _ = VirtualProtect(
                                     page_base as *const c_void,
                                     0x1000,
-                                    restore_prot,
+                                    old_prot,
                                     &mut old_prot,
                                 );
                             }
@@ -3662,14 +3964,30 @@ unsafe fn rekey_app_onexit_tables(
                         break;
                     }
                 }
-                let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-                if VirtualQuery(
-                    Some(p_first as usize as *const c_void),
-                    &mut mbi,
-                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-                ) != 0
-                    && mbi.State == MEM_COMMIT
-                {
+                let mut span_committed = true;
+                let mut chk_cur = p_first;
+                let chk_end = p_last.max(p_first.saturating_add(8));
+                while chk_cur < chk_end {
+                    let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                    if VirtualQuery(
+                        Some(chk_cur as usize as *const c_void),
+                        &mut mbi,
+                        std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                    ) == 0
+                        || mbi.State != MEM_COMMIT
+                        || (mbi.Protect.0 & (PAGE_GUARD.0 | PAGE_NOACCESS.0)) != 0
+                    {
+                        span_committed = false;
+                        break;
+                    }
+                    let next = (mbi.BaseAddress as u64).saturating_add(mbi.RegionSize as u64);
+                    if next <= chk_cur {
+                        span_committed = false;
+                        break;
+                    }
+                    chk_cur = next;
+                }
+                if span_committed {
                     *qptr.add(idx) = crt_fast_encode(p_first, new_ucrt_cookie);
                     *qptr.add(idx + 1) = crt_fast_encode(p_last, new_ucrt_cookie);
                     *qptr.add(idx + 2) = crt_fast_encode(p_end, new_ucrt_cookie);
@@ -3678,33 +3996,46 @@ unsafe fn rekey_app_onexit_tables(
                     if !rekeyed_arrays.contains(&arr_addr) {
                         rekeyed_arrays.push(arr_addr);
                         let n_entries = ((p_last - p_first) / 8) as usize;
-                        let mut arr_old_prot = PAGE_PROTECTION_FLAGS(0);
-                        let _ = VirtualProtect(
-                            arr_addr as *const c_void,
-                            n_entries.saturating_mul(8).max(8),
-                            PAGE_READWRITE,
-                            &mut arr_old_prot,
-                        );
-                        let entries_ptr = arr_addr as *mut u64;
-                        for ei in 0..n_entries {
-                            let enc_fn = *entries_ptr.add(ei);
-                            if enc_fn == old_ucrt_cookie {
-                                *entries_ptr.add(ei) = new_ucrt_cookie;
-                            } else {
-                                let mut raw_fn = crt_fast_decode(enc_fn, old_ucrt_cookie);
-                                if let Some(mapped_sub) =
-                                    remap_shifted_substrate_export(raw_fn, shifted_substrates)
-                                {
-                                    raw_fn = mapped_sub;
-                                } else {
-                                    for &(old_s, old_e, delta) in rebased_mods {
-                                        if raw_fn >= old_s && raw_fn < old_e {
-                                            raw_fn = (raw_fn as i64 + delta) as u64;
-                                            break;
+                        if n_entries > 0 {
+                            let arr_byte_len = n_entries.saturating_mul(8);
+                            let mut arr_old_prot = PAGE_PROTECTION_FLAGS(0);
+                            if VirtualProtect(
+                                arr_addr as *const c_void,
+                                arr_byte_len,
+                                PAGE_READWRITE,
+                                &mut arr_old_prot,
+                            )
+                            .is_ok()
+                            {
+                                let entries_ptr = arr_addr as *mut u64;
+                                for ei in 0..n_entries {
+                                    let enc_fn = *entries_ptr.add(ei);
+                                    if enc_fn == old_ucrt_cookie {
+                                        *entries_ptr.add(ei) = new_ucrt_cookie;
+                                    } else {
+                                        let mut raw_fn = crt_fast_decode(enc_fn, old_ucrt_cookie);
+                                        if let Some(mapped_sub) =
+                                            remap_shifted_substrate_export(raw_fn, shifted_substrates)
+                                        {
+                                            raw_fn = mapped_sub;
+                                        } else {
+                                            for &(old_s, old_e, delta) in rebased_mods {
+                                                if raw_fn >= old_s && raw_fn < old_e {
+                                                    raw_fn = (raw_fn as i64 + delta) as u64;
+                                                    break;
+                                                }
+                                            }
                                         }
+                                        *entries_ptr.add(ei) =
+                                            crt_fast_encode(raw_fn, new_ucrt_cookie);
                                     }
                                 }
-                                *entries_ptr.add(ei) = crt_fast_encode(raw_fn, new_ucrt_cookie);
+                                let _ = VirtualProtect(
+                                    arr_addr as *const c_void,
+                                    arr_byte_len,
+                                    arr_old_prot,
+                                    &mut arr_old_prot,
+                                );
                             }
                         }
                     }

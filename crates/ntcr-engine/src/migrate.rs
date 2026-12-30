@@ -58,7 +58,7 @@ use windows::Win32::System::Threading::{
 };
 
 const MIGRATE_WIRE_MAGIC: [u8; 8] = *b"WINCRMIG";
-const MIGRATE_WIRE_VERSION: u16 = 2;
+const MIGRATE_WIRE_VERSION: u16 = 3;
 const EXTENT_SLICE_BYTES: usize = 256 * 1024;
 const GPU_WIRE_SLICE_BYTES: usize = 64 * 1024;
 const DIRTY_BATCH_PAGES: usize = 512;
@@ -820,7 +820,7 @@ unsafe fn inject_synthetic_substrate_shift(
                     }
                 }
                 if !root_targets.is_empty() {
-                    let tail_start = stack_len.saturating_sub(0x800) & !7;
+                    let tail_start = stack_len.saturating_sub(0x4000) & !7;
                     let mut off = tail_start;
                     while off + 8 <= stack_len {
                         let q = u64::from_le_bytes(local_stack[off..off + 8].try_into().unwrap());
@@ -898,11 +898,13 @@ unsafe fn inject_synthetic_cross_build_substrates(
         m.text_blake3[0] ^= 0xFF;
         m.text_blake3[15] ^= 0xA5;
         let mut rva_jitter_by_old: HashMap<u32, u32> = HashMap::new();
-        for (idx, (rva, sname)) in m.named_exports.iter_mut().enumerate() {
+        let mut cum_jitter: u32 = 0x100;
+        for (rva, sname) in m.named_exports.iter_mut() {
             let old_rva = *rva;
-            let jitter = *rva_jitter_by_old
-                .entry(old_rva)
-                .or_insert_with(|| (((idx as u32 % 9) + 1) * 0x20) + 0x100);
+            let jitter = *rva_jitter_by_old.entry(old_rva).or_insert_with(|| {
+                cum_jitter = cum_jitter.saturating_add(0x10);
+                cum_jitter
+            });
             let fake_rva = old_rva.saturating_add(jitter);
             let live_va = live_base.saturating_add(old_rva as u64);
             let fake_va = fake_base.saturating_add(fake_rva as u64);
@@ -914,7 +916,7 @@ unsafe fn inject_synthetic_cross_build_substrates(
         }
         m.named_exports
             .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        m.size = m.size.saturating_add(0x4000);
+        m.size = m.size.saturating_add((cum_jitter as u64).saturating_add(0x4000));
         m.base = fake_base;
     }
 
@@ -982,24 +984,34 @@ unsafe fn inject_synthetic_cross_build_substrates(
         fix_reg(&mut ctx.0.R15);
         tr.context_bytes = ctx.to_bytes();
 
-        if tr.stack_base > ctx.0.Rsp && !root_thunks.is_empty() {
-            let tail_low = tr.stack_base.saturating_sub(0x800).max(ctx.0.Rsp & !7);
+        if tr.stack_base > ctx.0.Rsp {
+            let active_low = ctx.0.Rsp & !7;
+            let tail_low = tr.stack_base.saturating_sub(0x4000).max(active_low);
             let tail_high = tr.stack_base;
             for pa in non_image_private_allocs.iter_mut() {
                 for sp in &mut pa.committed_spans {
                     let sp_s = sp.base;
                     let sp_e = sp.base.saturating_add(sp.bytes.len() as u64);
-                    let ov_s = sp_s.max(tail_low) & !7;
+                    let ov_s = sp_s.max(active_low) & !7;
                     let ov_e = sp_e.min(tail_high) & !7;
                     let mut va = ov_s;
                     while va + 8 <= ov_e {
                         let rel = (va - sp_s) as usize;
                         let q = u64::from_le_bytes(sp.bytes[rel..rel + 8].try_into().unwrap());
-                        for &(rs, re, fake_entry) in &root_thunks {
-                            if q >= rs && q < re {
-                                let new_q = fake_entry + (q - rs);
-                                sp.bytes[rel..rel + 8].copy_from_slice(&new_q.to_le_bytes());
-                                break;
+                        let mut matched_root = false;
+                        if va >= tail_low {
+                            for &(rs, re, fake_entry) in &root_thunks {
+                                if q >= rs && q < re {
+                                    let new_q = fake_entry + (q - rs);
+                                    sp.bytes[rel..rel + 8].copy_from_slice(&new_q.to_le_bytes());
+                                    matched_root = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !matched_root {
+                            if let Some(&fv) = exp_remap.get(&q) {
+                                sp.bytes[rel..rel + 8].copy_from_slice(&fv.to_le_bytes());
                             }
                         }
                         va += 8;
@@ -1887,7 +1899,23 @@ fn handle_incoming_migration_stream(
                     );
                     bail!("unsupported architecture {arch}");
                 }
-                let _ = os_build;
+                let (_, host_build) = ntcr_sys::query_os_version();
+                if os_build != 0
+                    && host_build != 0
+                    && os_build != host_build
+                    && !modules.iter().any(|m| m.tier == ModuleTier::AgentRuntime)
+                {
+                    let reason = format!(
+                        "cross-build live migration requires a WinCR-launched source (source build {os_build} != receiver build {host_build})"
+                    );
+                    let _ = write_wire_msg(
+                        &mut stream,
+                        &MigrationWireMsg::HelloReject {
+                            reason: reason.clone(),
+                        },
+                    );
+                    bail!("{reason}");
+                }
                 match resolve_destination_exe_and_modules(
                     opts,
                     &exe_path,

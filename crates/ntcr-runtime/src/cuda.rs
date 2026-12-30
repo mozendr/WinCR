@@ -633,6 +633,19 @@ impl CudaRuntimeLedger {
 
 static CUDA_LEDGER: Mutex<CudaRuntimeLedger> = Mutex::new(CudaRuntimeLedger::new());
 
+pub fn snapshot_active_vmm_va_ranges() -> Vec<(u64, u64)> {
+    let _g = ReentrancyGuard::force_enter();
+    let Ok(led) = CUDA_LEDGER.lock() else {
+        return Vec::new();
+    };
+    led.extents
+        .iter()
+        .filter_map(|e| {
+            (e.dptr != 0 && e.size != 0).then_some((e.dptr, e.dptr.saturating_add(e.size)))
+        })
+        .collect()
+}
+
 pub fn purge_exited_thread_ctx_stack(tid_a: u32, tid_b: u32) {
     if !CUDA_HOOKS_INSTALLED.load(Ordering::Acquire) {
         return;
@@ -2767,12 +2780,9 @@ unsafe fn vmm_reserve_and_map_at_cursor(
 
     let prev_cursor = led.vmm_arena_cursor;
     if reserved_dptr == 0 {
-        let step_gran = gran.max(64 * 1024 * 1024);
         let mut candidate = led.vmm_arena_cursor.div_ceil(gran) * gran;
-        for _ in 0..256 {
-            if candidate.saturating_add(aligned_size) > CUDA_VMM_ARENA_END {
-                return Err(CUDA_ERROR_OUT_OF_MEMORY);
-            }
+        let mut step_idx = 0u32;
+        while candidate.saturating_add(aligned_size) <= CUDA_VMM_ARENA_END {
             let mut got = 0u64;
             let rc = orig_reserve(&mut got, aligned_size as usize, gran as usize, candidate, 0);
             if rc == CUDA_SUCCESS
@@ -2780,13 +2790,25 @@ unsafe fn vmm_reserve_and_map_at_cursor(
                 && got.saturating_add(aligned_size) <= CUDA_VMM_ARENA_END
             {
                 reserved_dptr = got;
-                led.vmm_arena_cursor = got + aligned_size;
+                let gap = got - candidate;
+                if gap == 0 {
+                    led.vmm_arena_cursor = got + aligned_size;
+                } else if gap <= 64 * 1024 * 1024 {
+                    led.vmm_arena_cursor = got + aligned_size;
+                    led.insert_free_vmm_range(candidate, gap);
+                }
                 break;
             }
             if rc == CUDA_SUCCESS && got != 0 {
                 let _ = orig_addr_free(got, aligned_size as usize);
             }
-            candidate = candidate.saturating_add(step_gran);
+            let stride = if step_idx < 32 {
+                gran
+            } else {
+                gran.max(64 * 1024 * 1024)
+            };
+            step_idx = step_idx.saturating_add(1);
+            candidate = candidate.saturating_add(stride);
         }
     }
     if reserved_dptr == 0 {
@@ -6496,7 +6518,14 @@ unsafe fn rehydrate_cuda_state_core(
     led.ensure_session_lineage();
     led.vmm_granularity = gs.vmm_granularity;
     led.vmm_arena_cursor = gs.vmm_arena_cursor.max(CUDA_VMM_ARENA_BASE);
-    led.free_vmm_ranges = gs.free_vmm_ranges.clone();
+    led.free_vmm_ranges = gs
+        .free_vmm_ranges
+        .iter()
+        .copied()
+        .filter(|&(b, s)| {
+            s > 0 && b >= CUDA_VMM_ARENA_BASE && b.saturating_add(s) <= CUDA_VMM_ARENA_END
+        })
+        .collect();
 
     let mut ctx_real_by_canon: HashMap<u64, (usize, i32)> = HashMap::new();
     for crec in &gs.contexts {

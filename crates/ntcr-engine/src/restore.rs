@@ -984,17 +984,30 @@ fn validate_image_compatibility(leaf: &VerifiedImage) -> Result<()> {
         bail!("unsupported checkpoint architecture '{}'", mf.arch);
     }
     let (_, cur_build) = query_os_version();
-    if mf.os_build != 0
-        && cur_build != 0
-        && mf.os_build != cur_build
-        && !mf.runtime_instrumented
-        && leaf.metadata.modules.iter().all(|m| m.named_exports.is_empty())
-    {
-        bail!(
-            "checkpoint Windows build mismatch: legacy image build {} != host build {}",
-            mf.os_build,
-            cur_build
-        );
+    if mf.os_build != 0 && cur_build != 0 && mf.os_build != cur_build {
+        if !mf.runtime_instrumented {
+            bail!(
+                "cross-build restore requires a WinCR-launched target (image build {} != host build {})",
+                mf.os_build,
+                cur_build
+            );
+        }
+        if leaf
+            .metadata
+            .modules
+            .iter()
+            .any(|m| {
+                m.tier == ModuleTier::Substrate
+                    && m.text_blake3 != [0u8; 32]
+                    && m.named_exports.is_empty()
+            })
+        {
+            bail!(
+                "checkpoint Windows build mismatch: legacy image build {} lacks substrate export symbol tables for host build {}",
+                mf.os_build,
+                cur_build
+            );
+        }
     }
     let exe_p = Path::new(&mf.exe_path);
     if !exe_p.exists() {

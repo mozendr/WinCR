@@ -1161,6 +1161,7 @@ pub struct PeRelocInspection {
     pub text_blake3: [u8; 32],
     pub export_fn_rvas: Vec<u32>,
     pub named_exports: Vec<(u32, String)>,
+    pub ordinal_exports: Vec<(u32, u32)>,
     pub forwarded_exports: Vec<(String, String)>,
     pub primary_iat_rva: u32,
     pub primary_iat_size: u32,
@@ -1353,6 +1354,7 @@ fn parse_pe_reloc_inspection_from_bytes(mod_base: u64, image: &[u8]) -> Option<P
 
     let mut export_fn_rvas = Vec::new();
     let mut named_exports = Vec::new();
+    let mut ordinal_exports = Vec::new();
     let mut forwarded_exports = Vec::new();
     if exp_rva != 0 && exp_sz >= 40 && (exp_rva as usize) + 40 <= image.len() {
         let e = exp_rva as usize;
@@ -1443,21 +1445,15 @@ fn parse_pe_reloc_inspection_from_bytes(mod_base: u64, image: &[u8]) -> Option<P
                     continue;
                 }
                 let is_fwd = rva >= exp_rva && rva < exp_rva.saturating_add(exp_sz);
+                let ord_num = ordinal_base.wrapping_add(fi as u32);
                 if !is_fwd {
                     export_fn_rvas.push(rva);
+                    ordinal_exports.push((ord_num, rva));
                     if !has_name[fi] {
-                        named_exports.push((
-                            rva,
-                            format!("#{}", ordinal_base.wrapping_add(fi as u32)),
-                        ));
+                        named_exports.push((rva, format!("#{ord_num}")));
                     }
-                } else if !has_name[fi] {
-                    if let Some(fwd_target) = read_cstr(rva as usize) {
-                        forwarded_exports.push((
-                            format!("#{}", ordinal_base.wrapping_add(fi as u32)),
-                            fwd_target,
-                        ));
-                    }
+                } else if let Some(fwd_target) = read_cstr(rva as usize) {
+                    forwarded_exports.push((format!("#{ord_num}"), fwd_target));
                 }
             }
             export_fn_rvas.sort_unstable();
@@ -1554,6 +1550,7 @@ fn parse_pe_reloc_inspection_from_bytes(mod_base: u64, image: &[u8]) -> Option<P
         text_blake3,
         export_fn_rvas,
         named_exports,
+        ordinal_exports,
         forwarded_exports,
         primary_iat_rva,
         primary_iat_size,

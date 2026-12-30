@@ -38,7 +38,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_MAPPED};
-use windows::Win32::System::Pipes::{GetNamedPipeInfo, PeekNamedPipe};
+use windows::Win32::System::Pipes::{GetNamedPipeHandleStateW, GetNamedPipeInfo, PeekNamedPipe};
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::Threading::{GetCurrentThreadId, SetEvent};
 
@@ -1004,12 +1004,18 @@ pub unsafe extern "system" fn hook_nt_remove_io_completion(
                     return st;
                 }
             }
-            let mut rem_100ns = -raw_to;
+            let total_ns = raw_to.unsigned_abs().saturating_mul(100);
+            let deadline = Instant::now() + Duration::from_nanos(total_ns);
             let slice_100ns: i64 = 200_000;
-            while rem_100ns > 0 {
+            loop {
                 if is_quiesce_requested() {
                     check_quiesce_barrier();
                 }
+                let now = Instant::now();
+                if now >= deadline {
+                    return STATUS_TIMEOUT_CODE;
+                }
+                let rem_100ns = (((deadline - now).as_nanos() / 100) as i64).max(1);
                 let step = rem_100ns.min(slice_100ns);
                 let mut rel = -step;
                 let pid_before = real_current_pid_fast();
@@ -1024,7 +1030,6 @@ pub unsafe extern "system" fn hook_nt_remove_io_completion(
                     continue;
                 }
                 if st == STATUS_TIMEOUT_CODE {
-                    rem_100ns -= step;
                     continue;
                 }
                 if st == 0 && !apc_context.is_null() {
@@ -1032,7 +1037,6 @@ pub unsafe extern "system" fn hook_nt_remove_io_completion(
                 }
                 return st;
             }
-            STATUS_TIMEOUT_CODE
         } else {
             loop {
                 if is_quiesce_requested() {
@@ -1114,12 +1118,18 @@ pub unsafe extern "system" fn hook_nt_remove_io_completion_ex(
                     return st;
                 }
             }
-            let mut rem_100ns = -raw_to;
+            let total_ns = raw_to.unsigned_abs().saturating_mul(100);
+            let deadline = Instant::now() + Duration::from_nanos(total_ns);
             let slice_100ns: i64 = 200_000;
-            while rem_100ns > 0 {
+            loop {
                 if is_quiesce_requested() {
                     check_quiesce_barrier();
                 }
+                let now = Instant::now();
+                if now >= deadline {
+                    return STATUS_TIMEOUT_CODE;
+                }
+                let rem_100ns = (((deadline - now).as_nanos() / 100) as i64).max(1);
                 let step = rem_100ns.min(slice_100ns);
                 let mut rel = -step;
                 let pid_before = real_current_pid_fast();
@@ -1134,11 +1144,7 @@ pub unsafe extern "system" fn hook_nt_remove_io_completion_ex(
                 if real_current_pid_fast() != pid_before {
                     continue;
                 }
-                if st == STATUS_TIMEOUT_CODE {
-                    rem_100ns -= step;
-                    continue;
-                }
-                if st == 0x0000_0101 {
+                if st == STATUS_TIMEOUT_CODE || st == 0x0000_0101 {
                     continue;
                 }
                 if st == 0 && !io_completion_info.is_null() && !num_entries_removed.is_null() {
@@ -1150,7 +1156,6 @@ pub unsafe extern "system" fn hook_nt_remove_io_completion_ex(
                 }
                 return st;
             }
-            STATUS_TIMEOUT_CODE
         } else {
             loop {
                 if is_quiesce_requested() {
@@ -1200,7 +1205,14 @@ pub unsafe extern "system" fn hook_get_queued_completion_status(
         || key_out.is_null()
         || overlapped_out.is_null()
     {
-        let ptr = ORIG_GQCS_KBASE.load(Ordering::Acquire);
+        let ptr = {
+            let p = ORIG_GQCS_KBASE.load(Ordering::Acquire);
+            if !p.is_null() {
+                p
+            } else {
+                ORIG_GQCS_K32.load(Ordering::Acquire)
+            }
+        };
         if !ptr.is_null() {
             let orig: Win32GqcsFn = std::mem::transmute(ptr);
             return orig(
@@ -1259,7 +1271,14 @@ pub unsafe extern "system" fn hook_get_queued_completion_status_ex(
         || num_entries_removed.is_null()
         || count == 0
     {
-        let ptr = ORIG_GQCS_EX_KBASE.load(Ordering::Acquire);
+        let ptr = {
+            let p = ORIG_GQCS_EX_KBASE.load(Ordering::Acquire);
+            if !p.is_null() {
+                p
+            } else {
+                ORIG_GQCS_EX_K32.load(Ordering::Acquire)
+            }
+        };
         if !ptr.is_null() {
             let orig: Win32GqcsExFn = std::mem::transmute(ptr);
             return orig(
@@ -1718,6 +1737,38 @@ pub unsafe extern "system" fn hook_set_waitable_timer_ex(
     ok
 }
 
+static WIN32_READ_BYPASS_TIDS: [AtomicU32; 128] = [const { AtomicU32::new(0) }; 128];
+
+unsafe fn is_blocking_sync_byte_pipe(file_handle: *mut c_void) -> bool {
+    let _g = ReentrancyGuard::force_enter();
+    let h = HANDLE(file_handle);
+    if GetFileType(h) != FILE_TYPE_PIPE {
+        return false;
+    }
+    let mut pflags = windows::Win32::System::Pipes::NAMED_PIPE_MODE(0);
+    if GetNamedPipeInfo(h, Some(&mut pflags), None, None, None).is_err()
+        || (pflags.0 & 0x0004) != 0
+    {
+        return false;
+    }
+    let mut hstate = windows::Win32::System::Pipes::NAMED_PIPE_MODE(0);
+    if GetNamedPipeHandleStateW(h, Some(&mut hstate), None, None, None, None).as_bool()
+        && (hstate.0 & 0x0001) != 0
+    {
+        return false;
+    }
+    let mut fmode = FileModeInformation::default();
+    let mut iosb = IoStatusBlock::default();
+    let mst = NtQueryInformationFile(
+        file_handle,
+        &mut iosb,
+        &mut fmode as *mut _ as *mut c_void,
+        std::mem::size_of::<FileModeInformation>() as u32,
+        16,
+    );
+    nt_ok(mst) && (fmode.Mode & 0x0000_0030) != 0
+}
+
 pub unsafe extern "system" fn hook_nt_read_file(
     file_handle: *mut c_void,
     event: *mut c_void,
@@ -1729,7 +1780,13 @@ pub unsafe extern "system" fn hook_nt_read_file(
     byte_offset: *const i64,
     key: *const u32,
 ) -> i32 {
-    if !is_ledger_active()
+    let cur_tid = crate::arena::current_tid_fast();
+    let bypassed = cur_tid != 0
+        && WIN32_READ_BYPASS_TIDS
+            .iter()
+            .any(|s| s.load(Ordering::Acquire) == cur_tid);
+    if bypassed
+        || !is_ledger_active()
         || is_in_reentrancy()
         || !event.is_null()
         || !apc_routine.is_null()
@@ -1751,124 +1808,9 @@ pub unsafe extern "system" fn hook_nt_read_file(
         );
     }
 
-    let is_sync_byte_pipe = {
-        let _g = ReentrancyGuard::force_enter();
-        let h = HANDLE(file_handle);
-        if GetFileType(h) != FILE_TYPE_PIPE {
-            false
-        } else {
-            let mut pflags = windows::Win32::System::Pipes::NAMED_PIPE_MODE(0);
-            if GetNamedPipeInfo(h, Some(&mut pflags), None, None, None).is_err()
-                || (pflags.0 & 0x0004) != 0
-            {
-                false
-            } else {
-                let mut fmode = FileModeInformation::default();
-                let mut iosb = IoStatusBlock::default();
-                let mst = NtQueryInformationFile(
-                    file_handle,
-                    &mut iosb,
-                    &mut fmode as *mut _ as *mut c_void,
-                    std::mem::size_of::<FileModeInformation>() as u32,
-                    16,
-                );
-                nt_ok(mst) && (fmode.Mode & 0x0000_0030) != 0
-            }
-        }
-    };
-
-    if is_sync_byte_pipe {
-        if !crate::ledger::ORIG_NT_DELAY_EXEC.load(Ordering::Acquire).is_null() {
-            loop {
-                check_quiesce_barrier();
-                let ready = {
-                    let _g = ReentrancyGuard::force_enter();
-                    let mut avail = 0u32;
-                    match PeekNamedPipe(HANDLE(file_handle), None, 0, None, Some(&mut avail), None)
-                    {
-                        Ok(()) => avail > 0,
-                        Err(_) => true,
-                    }
-                };
-                if ready {
-                    if is_quiesce_requested() {
-                        check_quiesce_barrier();
-                        continue;
-                    }
-                    break;
-                }
-                {
-                    let _wait_cnt = KernelWaitCounter::enter();
-                    if !is_quiesce_requested() {
-                        let mut rel_3ms: i64 = -30_000;
-                        let _ = crate::ledger::call_orig_nt_delay_exec(0, &mut rel_3ms);
-                    }
-                }
-                check_quiesce_barrier();
-            }
-        }
-    }
-
-    call_orig_nt_read_file(
-        file_handle,
-        event,
-        apc_routine,
-        apc_context,
-        io_status_block,
-        buffer,
-        length,
-        byte_offset,
-        key,
-    )
-}
-
-pub unsafe extern "system" fn hook_win32_read_file(
-    file_handle: *mut c_void,
-    buffer: *mut c_void,
-    bytes_to_read: u32,
-    bytes_read_out: *mut u32,
-    overlapped: *mut c_void,
-) -> i32 {
-    let orig_ptr = ORIG_READ_FILE_KBASE.load(Ordering::Acquire);
-    if !is_ledger_active()
-        || is_in_reentrancy()
-        || !overlapped.is_null()
-        || bytes_to_read == 0
-        || file_handle.is_null()
-        || orig_ptr.is_null()
+    if is_blocking_sync_byte_pipe(file_handle)
+        && !crate::ledger::ORIG_NT_DELAY_EXEC.load(Ordering::Acquire).is_null()
     {
-        if !orig_ptr.is_null() {
-            let orig: Win32ReadFileFn = std::mem::transmute(orig_ptr);
-            return orig(file_handle, buffer, bytes_to_read, bytes_read_out, overlapped);
-        }
-        return 0;
-    }
-    let is_sync_byte_pipe = {
-        let _g = ReentrancyGuard::force_enter();
-        let h = HANDLE(file_handle);
-        if GetFileType(h) != FILE_TYPE_PIPE {
-            false
-        } else {
-            let mut pflags = windows::Win32::System::Pipes::NAMED_PIPE_MODE(0);
-            if GetNamedPipeInfo(h, Some(&mut pflags), None, None, None).is_err()
-                || (pflags.0 & 0x0004) != 0
-            {
-                false
-            } else {
-                let mut fmode = FileModeInformation::default();
-                let mut iosb = IoStatusBlock::default();
-                let mst = NtQueryInformationFile(
-                    file_handle,
-                    &mut iosb,
-                    &mut fmode as *mut _ as *mut c_void,
-                    std::mem::size_of::<FileModeInformation>() as u32,
-                    16,
-                );
-                nt_ok(mst) && (fmode.Mode & 0x0000_0030) != 0
-            }
-        }
-    };
-    if is_sync_byte_pipe && !crate::ledger::ORIG_NT_DELAY_EXEC.load(Ordering::Acquire).is_null() {
         loop {
             check_quiesce_barrier();
             let ready = {
@@ -1896,8 +1838,96 @@ pub unsafe extern "system" fn hook_win32_read_file(
             check_quiesce_barrier();
         }
     }
+
+    call_orig_nt_read_file(
+        file_handle,
+        event,
+        apc_routine,
+        apc_context,
+        io_status_block,
+        buffer,
+        length,
+        byte_offset,
+        key,
+    )
+}
+
+pub unsafe extern "system" fn hook_win32_read_file(
+    file_handle: *mut c_void,
+    buffer: *mut c_void,
+    bytes_to_read: u32,
+    bytes_read_out: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    let orig_ptr = {
+        let p = ORIG_READ_FILE_KBASE.load(Ordering::Acquire);
+        if !p.is_null() {
+            p
+        } else {
+            ORIG_READ_FILE_K32.load(Ordering::Acquire)
+        }
+    };
+    if !is_ledger_active()
+        || is_in_reentrancy()
+        || !overlapped.is_null()
+        || bytes_to_read == 0
+        || file_handle.is_null()
+        || orig_ptr.is_null()
+    {
+        if !orig_ptr.is_null() {
+            let orig: Win32ReadFileFn = std::mem::transmute(orig_ptr);
+            return orig(file_handle, buffer, bytes_to_read, bytes_read_out, overlapped);
+        }
+        return 0;
+    }
+    let is_pipe = is_blocking_sync_byte_pipe(file_handle);
+    if is_pipe && !crate::ledger::ORIG_NT_DELAY_EXEC.load(Ordering::Acquire).is_null() {
+        loop {
+            check_quiesce_barrier();
+            let ready = {
+                let _g = ReentrancyGuard::force_enter();
+                let mut avail = 0u32;
+                match PeekNamedPipe(HANDLE(file_handle), None, 0, None, Some(&mut avail), None) {
+                    Ok(()) => avail > 0,
+                    Err(_) => true,
+                }
+            };
+            if ready {
+                if is_quiesce_requested() {
+                    check_quiesce_barrier();
+                    continue;
+                }
+                break;
+            }
+            {
+                let _wait_cnt = KernelWaitCounter::enter();
+                if !is_quiesce_requested() {
+                    let mut rel_3ms: i64 = -30_000;
+                    let _ = crate::ledger::call_orig_nt_delay_exec(0, &mut rel_3ms);
+                }
+            }
+            check_quiesce_barrier();
+        }
+    }
+    let cur_tid = crate::arena::current_tid_fast();
+    let mut bypass_slot: Option<usize> = None;
+    if is_pipe && cur_tid != 0 {
+        for (i, slot) in WIN32_READ_BYPASS_TIDS.iter().enumerate() {
+            if slot
+                .compare_exchange(0, cur_tid, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                bypass_slot = Some(i);
+                break;
+            }
+        }
+    }
     let orig: Win32ReadFileFn = std::mem::transmute(orig_ptr);
-    orig(file_handle, buffer, bytes_to_read, bytes_read_out, overlapped)
+    let rc = orig(file_handle, buffer, bytes_to_read, bytes_read_out, overlapped);
+    if let Some(i) = bypass_slot {
+        WIN32_READ_BYPASS_TIDS[i].store(0, Ordering::Release);
+    }
+    rc
 }
 
 fn register_new_socket(handle_value: u64, af: i32, sock_type: i32, protocol: i32, wsa_flags: u32) {

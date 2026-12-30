@@ -1795,6 +1795,8 @@ unsafe fn caller_has_restored_data(caller_rip: u64) -> bool {
     false
 }
 
+const POST_RESTORE_PTR_TAG: u64 = 1u64 << 63;
+
 #[no_mangle]
 pub unsafe extern "system" fn rust_rtl_encode_pointer_impl(
     ptr: *mut c_void,
@@ -1803,7 +1805,13 @@ pub unsafe extern "system" fn rust_rtl_encode_pointer_impl(
     let c0 = CANONICAL_PROCESS_COOKIE.load(Ordering::Acquire);
     if IS_RESTORED_PROCESS.load(Ordering::Acquire) && c0 != 0 && caller_has_restored_data(caller_rip)
     {
-        let encoded = ((ptr as u64) ^ (c0 as u64)).rotate_right(c0 & 0x3F);
+        let raw = ptr as u64;
+        let tagged = if raw != 0 && (raw >> 48) == 0 {
+            raw | POST_RESTORE_PTR_TAG
+        } else {
+            raw
+        };
+        let encoded = (tagged ^ (c0 as u64)).rotate_right(c0 & 0x3F);
         return encoded as usize as *mut c_void;
     }
     let orig: RtlPointerCodecFn =
@@ -1820,6 +1828,9 @@ pub unsafe extern "system" fn rust_rtl_decode_pointer_impl(
     if IS_RESTORED_PROCESS.load(Ordering::Acquire) && c0 != 0 && caller_has_restored_data(caller_rip)
     {
         let mut decoded = (ptr as u64).rotate_left(c0 & 0x3F) ^ (c0 as u64);
+        if (decoded & POST_RESTORE_PTR_TAG) != 0 {
+            return (decoded & !POST_RESTORE_PTR_TAG) as usize as *mut c_void;
+        }
         let cb_len = CROSS_BUILD_EXPORT_MAP_LEN.load(Ordering::Acquire) as usize;
         let cb_ptr = CROSS_BUILD_EXPORT_MAP_PTR.load(Ordering::Acquire);
         if cb_len > 0 && !cb_ptr.is_null() {
@@ -1998,16 +2009,22 @@ pub fn register_rebased_modules(rebased: &[(u64, u64, i64)]) {
 }
 
 pub fn register_cross_build_export_remaps(pairs: &[(u64, u64)]) {
+    let _g = ReentrancyGuard::force_enter();
+    let prev_len = CROSS_BUILD_EXPORT_MAP_LEN.swap(0, Ordering::AcqRel) as usize;
+    let prev_ptr = CROSS_BUILD_EXPORT_MAP_PTR.swap(null_mut(), Ordering::AcqRel);
+    if !prev_ptr.is_null() && prev_len > 0 {
+        unsafe {
+            let _ = Box::from_raw(std::ptr::slice_from_raw_parts_mut(prev_ptr, prev_len));
+        }
+    }
     if pairs.is_empty() {
-        CROSS_BUILD_EXPORT_MAP_LEN.store(0, Ordering::Release);
-        CROSS_BUILD_EXPORT_MAP_PTR.store(null_mut(), Ordering::Release);
         return;
     }
-    let _g = ReentrancyGuard::force_enter();
     let mut owned = pairs.to_vec();
     owned.sort_unstable_by_key(|p| p.0);
     owned.dedup_by_key(|p| p.0);
     let len = owned.len().min(u32::MAX as usize);
+    owned.truncate(len);
     let boxed = owned.into_boxed_slice();
     let raw = Box::into_raw(boxed) as *mut (u64, u64);
     CROSS_BUILD_EXPORT_MAP_PTR.store(raw, Ordering::Release);

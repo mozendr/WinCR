@@ -5,7 +5,7 @@ use crate::handles::{
 use crate::locate_probe_dll;
 use anyhow::{bail, Context, Result};
 use ntcr_format::{
-    align_up_4k, in_any_app_arena, in_cuda_vmm_arena, in_runtime_private, load_and_verify,
+    align_up_4k, in_any_app_arena, in_runtime_private, load_and_verify,
     read_section_bytes, BootstrapHeapChunk, CowExtentInput, CrtFdRecord, DirtyPageInput,
     GpuCheckpointInput, GuardSpanMeta, ImageBuilder, ImageManifest, IncrementalParentRef,
     IocpAssociationRecord, ModuleRecord, ModuleTier, PendingAcceptExRecord, PendingWsaRecvRecord,
@@ -2370,8 +2370,8 @@ fn apply_protection_update_to_extents(
 fn capture_va_from_clone(
     clone: HANDLE,
     peb_addr: u64,
-    saved_process_heap: u64,
-    has_cuda_gpu: bool,
+    _saved_process_heap: u64,
+    _has_cuda_gpu: bool,
     threads: &[ThreadRecord],
     excluded_stack_bases: &[u64],
     modules: &[ModuleRecord],
@@ -2610,14 +2610,6 @@ fn capture_va_from_clone(
         }
         if let Some(st) = runtime_state {
             if in_runtime_private(base) {
-                continue;
-            }
-            let alloc_base_u64 = mbi.AllocationBase as u64;
-            if has_cuda_gpu
-                && in_cuda_vmm_arena(base)
-                && alloc_base_u64 != saved_process_heap
-                && !thread_stack_bases.contains(&alloc_base_u64)
-            {
                 continue;
             }
             if st
