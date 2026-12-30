@@ -35,6 +35,10 @@ path = "src/bin/cuda_worker.rs"
 name = "ntcr-tcp-escrow-worker"
 path = "src/bin/tcp_escrow_worker.rs"
 
+[[bin]]
+name = "wincr-cuda-rollout"
+path = "src/bin/cuda_rollout_worker.rs"
+
 [dependencies]
 anyhow.workspace = true
 blake3.workspace = true

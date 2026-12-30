@@ -23,6 +23,8 @@ During a checkpoint, tracked threads park at restartable wait hooks while PssCap
 
 On Windows WDDM, where the CUDA driver does not support process checkpointing, WinCR intercepts nvcuda.dll on load and routes cuMemAlloc and cuMemAllocPitch into deterministic cuMemAddressReserve and cuMemCreate mappings at 0xC00000000, suballocating small buffers inside 2 MiB slabs so 64 bit device pointers stored in VRAM stay valid across processes. Contexts, PTX and cubin modules, kernel functions, streams, and events use virtualized handles while module device globals are discovered at load time and tracked via cuModuleGetGlobal, and driver internal host allocations stay outside CPU snapshots. Read only weight allocations sealed immutable through ntcr_cuda_seal_immutable reject post seal writes, skip device to host copies during incremental dumps across verified allocation lineages, stream multi gigabyte VRAM snapshots directly to disk, release all VRAM on process exit, and share one physical allocation across forked branches through WIN32_KMT handles.
 
+[![WinCR CUDA demo](assets/wincr_cuda_demo.gif)](assets/wincr_cuda_demo.mp4)
+
 Images also record kernel object state needed on wakeup: drained IoCompletion packet queues, WaitCompletionPacket bindings, WaitableTimer deadlines and intervals, overlapped file descriptors, Winsock listeners and established TCP sockets (including unread receive data via MSG_PEEK), named and anonymous pipe channels with unread kernel buffers, and shared memory sections.
 
 On restore or branch creation, WinCR spawns suspended processes, maps saved extents as shared PAGE_WRITECOPY views, reconstructs handles and exact numeric socket slots, pairs pipes and restores queued bytes, rewrites child process handles across trees, updates stack cookies via .pdata unwinding, restores CUDA contexts and VMM mappings, and releases all threads at a shared barrier. External TCP connections survive backend crashes either through the WinCR stream proxy or directly through the WinCR socket escrow process, which holds a duplicated AFD socket open by registration ID while the server PID is dead so tcpip.sys buffers incoming client frames sent after the checkpoint boundary, then places the socket back onto its original numeric SOCKET slot and swaps its completion port via NtSetInformationFile class 61.
@@ -124,6 +126,7 @@ Run the standalone Python demos (additional research prototypes live in [experim
 
 ```powershell
 pip install -r demo/requirements.txt
+C:\Python313\python.exe demo\cuda_vmm_showcase.py
 C:\Python313\python.exe demo\zero_drop_tcp_migration.py
 C:\Python313\python.exe demo\multiprocess_tree_pipeline.py
 C:\Python313\python.exe demo\multiverse_forkserver.py
