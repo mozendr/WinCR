@@ -12,13 +12,14 @@ use ntcr_format::{
 };
 use ntcr_ipc::{
     ParentGpuExtentHint, ParentGpuHintsEnvelope, SharedGpuExtentSpec, SharedGpuHandleKind,
-    ENV_GPU_SHARED_EXTENTS_FILE,
+    ENV_GPU_SHARED_EXTENTS_FILE, ENV_GPU_SHARED_EXTENTS_INLINE,
 };
 use ntcr_sys::csprng_bytes;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -438,7 +439,14 @@ struct CudaRuntimeLedger {
     unsupported_reason: Option<String>,
     staged_file: Option<String>,
     staged_payload_file: Option<String>,
+    staged_shm_name: Option<String>,
+    staged_shm_handle: usize,
+    staged_shm_meta_len: usize,
+    staged_shm_payload_len: usize,
 }
+
+static SEALED_EXPORT_SHM_HANDLE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 impl CudaRuntimeLedger {
     const fn new() -> Self {
@@ -465,6 +473,10 @@ impl CudaRuntimeLedger {
             unsupported_reason: None,
             staged_file: None,
             staged_payload_file: None,
+            staged_shm_name: None,
+            staged_shm_handle: 0,
+            staged_shm_meta_len: 0,
+            staged_shm_payload_len: 0,
         }
     }
 
@@ -5037,14 +5049,24 @@ pub unsafe fn seal_immutable_vmm_extent(dptr: u64) -> i32 {
     CUDA_SUCCESS
 }
 
-pub fn current_gpu_snapshot_fields() -> (Option<String>, Option<String>, Option<String>) {
+pub fn current_gpu_snapshot_fields() -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    usize,
+    usize,
+    Option<String>,
+) {
     let _g = ReentrancyGuard::force_enter();
     let Ok(led) = CUDA_LEDGER.lock() else {
-        return (None, None, None);
+        return (None, None, None, 0, 0, None);
     };
     (
         led.staged_file.clone(),
         led.staged_payload_file.clone(),
+        led.staged_shm_name.clone(),
+        led.staged_shm_meta_len,
+        led.staged_shm_payload_len,
         led.unsupported_reason.clone(),
     )
 }
@@ -5052,12 +5074,425 @@ pub fn current_gpu_snapshot_fields() -> (Option<String>, Option<String>, Option<
 pub fn resume_after_checkpoint() {
     let _g = ReentrancyGuard::force_enter();
     GPU_QUIESCED.store(false, Ordering::SeqCst);
+    let prev_sealed = SEALED_EXPORT_SHM_HANDLE.swap(0, Ordering::AcqRel);
+    if prev_sealed != 0 {
+        unsafe {
+            let _ = CloseHandle(HANDLE(prev_sealed as *mut c_void));
+        }
+    }
     if let Ok(mut led) = CUDA_LEDGER.lock() {
         if let Some(old_file) = led.staged_file.take() {
             let _ = std::fs::remove_file(old_file);
         }
         if let Some(old_pfile) = led.staged_payload_file.take() {
             let _ = std::fs::remove_file(old_pfile);
+        }
+        led.staged_shm_name = None;
+        led.staged_shm_meta_len = 0;
+        led.staged_shm_payload_len = 0;
+        if led.staged_shm_handle != 0 {
+            let raw_h = led.staged_shm_handle;
+            led.staged_shm_handle = 0;
+            unsafe {
+                let _ = CloseHandle(HANDLE(raw_h as *mut c_void));
+            }
+        }
+    }
+}
+
+unsafe fn create_ram_shm_with_meta_and_payload(
+    prefix: &str,
+    meta_bytes: &[u8],
+    payload_bytes: &[u8],
+) -> Result<(String, usize), String> {
+    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows::Win32::System::Memory::{
+        CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_WRITE, PAGE_READWRITE,
+    };
+
+    let pid = real_current_pid_fast();
+    let seq = STAGE_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let shm_name = format!(r"Local\{prefix}_{pid}_{seq}");
+    let wide: Vec<u16> = std::ffi::OsStr::new(&shm_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let total = meta_bytes
+        .len()
+        .checked_add(payload_bytes.len())
+        .ok_or_else(|| "GPU SHM size overflow".to_string())?
+        .max(4096);
+    let h_map = CreateFileMappingW(
+        INVALID_HANDLE_VALUE,
+        None,
+        PAGE_READWRITE,
+        ((total as u64) >> 32) as u32,
+        (total as u64 & 0xFFFF_FFFF) as u32,
+        windows::core::PCWSTR(wide.as_ptr()),
+    )
+    .map_err(|e| format!("CreateFileMappingW({shm_name}) failed: {e}"))?;
+    if h_map.is_invalid() || h_map.0.is_null() {
+        return Err(format!("CreateFileMappingW({shm_name}) returned invalid handle"));
+    }
+    let view = MapViewOfFile(h_map, FILE_MAP_WRITE, 0, 0, total);
+    if view.Value.is_null() {
+        let _ = CloseHandle(h_map);
+        return Err(format!("MapViewOfFile({shm_name}) failed"));
+    }
+    let dst = view.Value as *mut u8;
+    if !meta_bytes.is_empty() {
+        std::ptr::copy_nonoverlapping(meta_bytes.as_ptr(), dst, meta_bytes.len());
+    }
+    if !payload_bytes.is_empty() {
+        std::ptr::copy_nonoverlapping(
+            payload_bytes.as_ptr(),
+            dst.add(meta_bytes.len()),
+            payload_bytes.len(),
+        );
+    }
+    let _ = UnmapViewOfFile(view);
+    Ok((shm_name, h_map.0 as usize))
+}
+
+pub fn is_portable_ptx_image(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.starts_with(b"\x7fELF") {
+        return false;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    text.contains(".version") && text.contains(".target")
+}
+
+pub unsafe fn export_sealed_gpu_weights_to_shm(
+) -> Result<(bool, Option<String>, usize, usize), String> {
+    let _g = ReentrancyGuard::force_enter();
+    let _vm_tag = CudaDriverCallGuard::enter();
+    if !CUDA_HOOKS_INSTALLED.load(Ordering::Acquire) {
+        if GetModuleHandleW(w!("nvcuda.dll")).is_ok() {
+            return Err(
+                "CUDA live migration blocked (fail-closed): nvcuda.dll loaded without hooks".into(),
+            );
+        }
+        return Ok((false, None, 0, 0));
+    }
+    if !CUDA_REQUIRED_HOOKS_OK.load(Ordering::Acquire) {
+        return Err(
+            "CUDA live migration blocked (fail-closed): required nvcuda.dll hooks failed".into(),
+        );
+    }
+
+    let (
+        session_lineage_id,
+        vmm_granularity,
+        vmm_arena_cursor,
+        active_canonical_ctx,
+        contexts_snap,
+        sealed_snap,
+        modules_snap,
+        primary_ord,
+    ) = {
+        let mut led = CUDA_LEDGER
+            .lock()
+            .map_err(|_| "CUDA ledger mutex poisoned".to_string())?;
+        if let Some(ref reason) = led.unsupported_reason {
+            return Err(format!("CUDA live migration blocked (fail-closed): {reason}"));
+        }
+        if led.contexts.is_empty() {
+            return Ok((false, None, 0, 0));
+        }
+        led.ensure_session_lineage();
+        let p_ord = led.contexts[0].device_ordinal;
+        if led.contexts.iter().any(|c| c.device_ordinal != p_ord) {
+            return Err("multi-GPU contexts within a single process are unsupported".into());
+        }
+        if led.vmm_granularity == 0 {
+            led.vmm_granularity = query_vmm_granularity_for_device(p_ord)
+                .map_err(|rc| format!("cuMemGetAllocationGranularity failed: {rc}"))?;
+        }
+        let ctxs: Vec<(u64, usize, i32, bool, u32, u32)> = led
+            .contexts
+            .iter()
+            .map(|c| {
+                (
+                    c.canonical_ctx,
+                    c.real_ctx,
+                    c.device_ordinal,
+                    c.is_primary,
+                    c.flags,
+                    c.primary_refcount,
+                )
+            })
+            .collect();
+        let sealed: Vec<(u32, u64, u64, u64, bool, [u8; 16])> = led
+            .extents
+            .iter()
+            .filter(|e| e.immutable_sealed)
+            .map(|e| (e.extent_id, e.canonical_ctx, e.dptr, e.size, e.is_slab, e.lineage_id))
+            .collect();
+        let mods: Vec<GpuModuleMeta> = led
+            .modules
+            .iter()
+            .map(|m| GpuModuleMeta {
+                canonical_mod: m.canonical_mod,
+                canonical_ctx: m.canonical_ctx,
+                image_bytes: m.image_bytes.clone(),
+                functions: m
+                    .functions
+                    .iter()
+                    .map(|(cf, _, nm)| (*cf, nm.clone()))
+                    .collect(),
+                globals: Vec::new(),
+            })
+            .collect();
+        (
+            led.session_lineage_id,
+            led.vmm_granularity,
+            led.vmm_arena_cursor,
+            led.active_canonical_ctx,
+            ctxs,
+            sealed,
+            mods,
+            p_ord,
+        )
+    };
+
+    let set_ctx_ptr = ORIG_CU_CTX_SET_CURRENT.load(Ordering::Acquire);
+    let get_ctx_ptr = ORIG_CU_CTX_GET_CURRENT.load(Ordering::Acquire);
+    let dtoh_ptr = ORIG_CU_MEMCPY_DTOH_V2.load(Ordering::Acquire);
+    let drv_ver_ptr = ORIG_CU_DRIVER_GET_VERSION.load(Ordering::Acquire);
+    let dev_get_ptr = ORIG_CU_DEVICE_GET.load(Ordering::Acquire);
+    let dev_name_ptr = ORIG_CU_DEVICE_GET_NAME.load(Ordering::Acquire);
+    let dev_uuid_ptr = ORIG_CU_DEVICE_GET_UUID.load(Ordering::Acquire);
+    let dev_attr_ptr = ORIG_CU_DEVICE_GET_ATTRIBUTE.load(Ordering::Acquire);
+    if set_ctx_ptr.is_null()
+        || dtoh_ptr.is_null()
+        || drv_ver_ptr.is_null()
+        || dev_get_ptr.is_null()
+        || dev_name_ptr.is_null()
+        || dev_uuid_ptr.is_null()
+        || dev_attr_ptr.is_null()
+    {
+        return Err("missing required nvcuda.dll driver symbols for GPU sealed export".into());
+    }
+    let orig_set_ctx: CuCtxSetCurrentFn = std::mem::transmute(set_ctx_ptr);
+    let orig_dtoh: CuMemcpyDtoHV2Fn = std::mem::transmute(dtoh_ptr);
+    let orig_drv_ver: CuDriverGetVersionFn = std::mem::transmute(drv_ver_ptr);
+    let orig_dev_get: CuDeviceGetFn = std::mem::transmute(dev_get_ptr);
+    let orig_dev_name: CuDeviceGetNameFn = std::mem::transmute(dev_name_ptr);
+    let orig_dev_uuid: CuDeviceGetUuidFn = std::mem::transmute(dev_uuid_ptr);
+    let orig_dev_attr: CuDeviceGetAttributeFn = std::mem::transmute(dev_attr_ptr);
+
+    let mut saved_caller_ctx: *mut c_void = null_mut();
+    if !get_ctx_ptr.is_null() {
+        let orig_get_ctx: CuCtxGetCurrentFn = std::mem::transmute(get_ctx_ptr);
+        let _ = orig_get_ctx(&mut saved_caller_ctx);
+    }
+
+    let mut cu_dev: c_int = 0;
+    if orig_dev_get(&mut cu_dev, primary_ord) != CUDA_SUCCESS {
+        return Err(format!("cuDeviceGet({primary_ord}) failed"));
+    }
+    let mut name_buf = [0u8; 128];
+    let _ = orig_dev_name(name_buf.as_mut_ptr() as *mut c_char, 128, cu_dev);
+    let nul = name_buf.iter().position(|&b| b == 0).unwrap_or(name_buf.len());
+    let device_name = String::from_utf8_lossy(&name_buf[..nul]).to_string();
+    let mut device_uuid = [0u8; 16];
+    let _ = orig_dev_uuid(&mut device_uuid, cu_dev);
+    let mut compute_major = 0;
+    let mut compute_minor = 0;
+    let _ = orig_dev_attr(
+        &mut compute_major,
+        CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+        cu_dev,
+    );
+    let _ = orig_dev_attr(
+        &mut compute_minor,
+        CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+        cu_dev,
+    );
+    let mut driver_version = 0;
+    let _ = orig_drv_ver(&mut driver_version);
+
+    let total_sealed_bytes: usize = sealed_snap.iter().map(|e| e.3 as usize).sum();
+    let mut payload_buf: Vec<u8> = Vec::with_capacity(total_sealed_bytes);
+    let mut scratch = vec![0u8; STREAM_IO_SCRATCH_BYTES];
+    let mut extent_metas = Vec::with_capacity(sealed_snap.len());
+
+    for &(extent_id, canonical_ctx, dptr, size, is_slab, lineage_id) in &sealed_snap {
+        let still_sealed = CUDA_LEDGER
+            .lock()
+            .ok()
+            .map(|led| {
+                led.extents.iter().any(|e| {
+                    e.extent_id == extent_id
+                        && e.dptr == dptr
+                        && e.size == size
+                        && e.immutable_sealed
+                        && e.lineage_id == lineage_id
+                })
+            })
+            .unwrap_or(false);
+        if !still_sealed {
+            continue;
+        }
+        if let Some(&(_, real_ctx, _, _, _, _)) =
+            contexts_snap.iter().find(|c| c.0 == canonical_ctx)
+        {
+            let _ = orig_set_ctx(real_ctx as *mut c_void);
+        }
+        let expected_chunks = (size as usize).div_ceil(GPU_CHUNK_BYTES);
+        let mut chunks = Vec::with_capacity(expected_chunks);
+        let mut ext_off = 0u64;
+        while ext_off < size {
+            let win_len = ((size - ext_off) as usize).min(STREAM_IO_SCRATCH_BYTES);
+            let drc = orig_dtoh(scratch.as_mut_ptr() as *mut c_void, dptr + ext_off, win_len);
+            if drc != CUDA_SUCCESS {
+                let _ = orig_set_ctx(saved_caller_ctx);
+                return Err(format!(
+                    "cuMemcpyDtoH_v2 failed during Round-0 sealed GPU export at 0x{:x}: {drc}",
+                    dptr + ext_off
+                ));
+            }
+            let mut sub_off = 0usize;
+            while sub_off < win_len {
+                let clen = (win_len - sub_off).min(GPU_CHUNK_BYTES);
+                let slice = &scratch[sub_off..sub_off + clen];
+                let digest = *blake3::hash(slice).as_bytes();
+                let poff = payload_buf.len() as u64;
+                payload_buf.extend_from_slice(slice);
+                chunks.push(GpuVramChunkMeta {
+                    offset: ext_off + sub_off as u64,
+                    len: clen as u32,
+                    blake3: digest,
+                    payload_offset: Some(poff),
+                });
+                sub_off += clen;
+            }
+            ext_off += win_len as u64;
+        }
+        extent_metas.push(GpuVmmExtentMeta {
+            extent_id,
+            canonical_ctx,
+            dptr,
+            size,
+            immutable_sealed: true,
+            is_slab,
+            lineage_id,
+            chunks,
+        });
+    }
+    let _ = orig_set_ctx(saved_caller_ctx);
+
+    let ctx_records: Vec<GpuContextRecord> = contexts_snap
+        .iter()
+        .map(|&(canonical_ctx, _, device_ordinal, is_primary, flags, primary_refcount)| {
+            GpuContextRecord {
+                canonical_ctx,
+                device_ordinal,
+                is_primary,
+                flags,
+                primary_refcount,
+            }
+        })
+        .collect();
+
+    let state = GpuCheckpointState {
+        device_name,
+        device_uuid,
+        compute_major,
+        compute_minor,
+        driver_version,
+        vmm_granularity,
+        vmm_arena_cursor,
+        active_canonical_ctx,
+        session_lineage_id,
+        free_vmm_ranges: Vec::new(),
+        thread_ctx_stacks: Vec::new(),
+        contexts: ctx_records,
+        extents: extent_metas,
+        suballocations: Vec::new(),
+        modules: modules_snap,
+        streams: Vec::new(),
+        events: Vec::new(),
+        gpu_payload_section_id: None,
+        dtoh_bytes_transferred: payload_buf.len() as u64,
+        immutable_bytes_skipped_dtoh: 0,
+    };
+    let meta_bytes =
+        bincode::serialize(&state).map_err(|e| format!("serializing sealed GPU state: {e}"))?;
+    let (shm_name, shm_handle) =
+        create_ram_shm_with_meta_and_payload("ntcr_gpu_sealed", &meta_bytes, &payload_buf)?;
+    let prev = SEALED_EXPORT_SHM_HANDLE.swap(shm_handle, Ordering::AcqRel);
+    if prev != 0 {
+        let _ = CloseHandle(HANDLE(prev as *mut c_void));
+    }
+    Ok((true, Some(shm_name), meta_bytes.len(), payload_buf.len()))
+}
+
+pub unsafe fn quiesce_and_stage_gpu_snapshot_to_shm(
+    parent_hints: &[ParentGpuExtentHint],
+) -> Result<Option<(String, usize, usize)>, String> {
+    match quiesce_and_stage_gpu_snapshot_inner(parent_hints, None, true)? {
+        Some(GpuStageOutput::Ram {
+            meta_bytes,
+            payload_bytes,
+        }) => {
+            let (shm_name, shm_h) = create_ram_shm_with_meta_and_payload(
+                "ntcr_gpu_cut",
+                &meta_bytes,
+                &payload_bytes,
+            )?;
+            if let Ok(mut led) = CUDA_LEDGER.lock() {
+                if led.staged_shm_handle != 0 {
+                    let _ = CloseHandle(HANDLE(led.staged_shm_handle as *mut c_void));
+                }
+                led.staged_shm_name = Some(shm_name.clone());
+                led.staged_shm_handle = shm_h;
+                led.staged_shm_meta_len = meta_bytes.len();
+                led.staged_shm_payload_len = payload_bytes.len();
+            }
+            Ok(Some((shm_name, meta_bytes.len(), payload_bytes.len())))
+        }
+        _ => Ok(None),
+    }
+}
+
+enum GpuStageOutput {
+    Disk(String),
+    Ram {
+        meta_bytes: Vec<u8>,
+        payload_bytes: Vec<u8>,
+    },
+}
+
+enum GpuPayloadSink {
+    Disk {
+        file: File,
+        payload_path: PathBuf,
+        meta_path: PathBuf,
+    },
+    Ram(Vec<u8>),
+}
+
+impl GpuPayloadSink {
+    fn write_chunk(&mut self, slice: &[u8]) -> Result<(), String> {
+        match self {
+            Self::Disk { file, .. } => file
+                .write_all(slice)
+                .map_err(|e| format!("writing staged GPU chunk failed: {e}")),
+            Self::Ram(buf) => {
+                buf.extend_from_slice(slice);
+                Ok(())
+            }
+        }
+    }
+
+    fn cleanup_on_err(self) {
+        if let Self::Disk {
+            file, payload_path, ..
+        } = self
+        {
+            drop(file);
+            let _ = std::fs::remove_file(payload_path);
         }
     }
 }
@@ -5066,6 +5501,17 @@ pub unsafe fn quiesce_and_stage_gpu_snapshot(
     inline_parent_hints: &[ParentGpuExtentHint],
     parent_hints_file: Option<&str>,
 ) -> Result<Option<String>, String> {
+    match quiesce_and_stage_gpu_snapshot_inner(inline_parent_hints, parent_hints_file, false)? {
+        Some(GpuStageOutput::Disk(p)) => Ok(Some(p)),
+        _ => Ok(None),
+    }
+}
+
+unsafe fn quiesce_and_stage_gpu_snapshot_inner(
+    inline_parent_hints: &[ParentGpuExtentHint],
+    parent_hints_file: Option<&str>,
+    to_ram: bool,
+) -> Result<Option<GpuStageOutput>, String> {
     let _g = ReentrancyGuard::force_enter();
     let loaded_envelope: Option<ParentGpuHintsEnvelope> = if let Some(hpath) = parent_hints_file {
         let raw = std::fs::read(hpath)
@@ -5122,7 +5568,7 @@ pub unsafe fn quiesce_and_stage_gpu_snapshot(
             env.session_lineage_id != [0u8; 16]
                 && env.session_lineage_id == led.session_lineage_id
         })
-        .unwrap_or(false);
+        .unwrap_or(!inline_parent_hints.is_empty());
     let parent_hints: &[ParentGpuExtentHint] = if let Some(ref env) = loaded_envelope {
         &env.extents
     } else {
@@ -5236,14 +5682,22 @@ pub unsafe fn quiesce_and_stage_gpu_snapshot(
             .map_err(|rc| format!("cuMemGetAllocationGranularity failed: {rc}"))?;
     }
 
-    let seq = STAGE_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = real_current_pid_fast();
-    let payload_stage_path =
-        std::env::temp_dir().join(format!("ntcr_gpu_payload_{pid}_{seq}.bin"));
-    let meta_stage_path = std::env::temp_dir().join(format!("ntcr_gpu_stage_{pid}_{seq}.meta"));
-
-    let mut payload_file = File::create(&payload_stage_path)
-        .map_err(|e| format!("creating staged GPU payload file failed: {e}"))?;
+    let mut sink = if to_ram {
+        GpuPayloadSink::Ram(Vec::new())
+    } else {
+        let seq = STAGE_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = real_current_pid_fast();
+        let payload_stage_path =
+            std::env::temp_dir().join(format!("ntcr_gpu_payload_{pid}_{seq}.bin"));
+        let meta_stage_path = std::env::temp_dir().join(format!("ntcr_gpu_stage_{pid}_{seq}.meta"));
+        let payload_file = File::create(&payload_stage_path)
+            .map_err(|e| format!("creating staged GPU payload file failed: {e}"))?;
+        GpuPayloadSink::Disk {
+            file: payload_file,
+            payload_path: payload_stage_path,
+            meta_path: meta_stage_path,
+        }
+    };
     let mut payload_cursor: u64 = 0;
     let mut scratch = vec![0u8; STREAM_IO_SCRATCH_BYTES];
 
@@ -5311,8 +5765,7 @@ pub unsafe fn quiesce_and_stage_gpu_snapshot(
             );
             if drc != CUDA_SUCCESS {
                 let _ = orig_set_ctx(saved_caller_ctx);
-                drop(payload_file);
-                let _ = std::fs::remove_file(&payload_stage_path);
+                sink.cleanup_on_err();
                 return Err(format!(
                     "cuMemcpyDtoH_v2 failed for extent 0x{:x}+0x{:x} (len={win_len}): {drc}",
                     ext.dptr, ext_off
@@ -5331,11 +5784,10 @@ pub unsafe fn quiesce_and_stage_gpu_snapshot(
                     None
                 } else {
                     let poff = payload_cursor;
-                    if let Err(e) = payload_file.write_all(slice) {
+                    if let Err(e) = sink.write_chunk(slice) {
                         let _ = orig_set_ctx(saved_caller_ctx);
-                        drop(payload_file);
-                        let _ = std::fs::remove_file(&payload_stage_path);
-                        return Err(format!("writing staged GPU chunk failed: {e}"));
+                        sink.cleanup_on_err();
+                        return Err(e);
                     }
                     payload_cursor += slice.len() as u64;
                     Some(poff)
@@ -5372,8 +5824,7 @@ pub unsafe fn quiesce_and_stage_gpu_snapshot(
         if !tm.globals.is_empty() {
             if glob_ptr.is_null() {
                 let _ = orig_set_ctx(saved_caller_ctx);
-                drop(payload_file);
-                let _ = std::fs::remove_file(&payload_stage_path);
+                sink.cleanup_on_err();
                 return Err("missing cuModuleGetGlobal_v2 during GPU module global capture".into());
             }
             let orig_glob: CuModuleGetGlobalV2Fn = std::mem::transmute(glob_ptr);
@@ -5387,16 +5838,14 @@ pub unsafe fn quiesce_and_stage_gpu_snapshot(
                 let grc = orig_glob(&mut gptr, &mut gsz, tm.real_mod as *mut c_void, cs.as_ptr());
                 if grc != CUDA_SUCCESS || gptr == 0 || gsz == 0 {
                     let _ = orig_set_ctx(saved_caller_ctx);
-                    drop(payload_file);
-                    let _ = std::fs::remove_file(&payload_stage_path);
+                    sink.cleanup_on_err();
                     return Err(format!(
                         "cuModuleGetGlobal_v2({sym}) failed during GPU capture: {grc}"
                     ));
                 }
                 if (*expected_sz as usize) != 0 && gsz != (*expected_sz as usize) {
                     let _ = orig_set_ctx(saved_caller_ctx);
-                    drop(payload_file);
-                    let _ = std::fs::remove_file(&payload_stage_path);
+                    sink.cleanup_on_err();
                     return Err(format!(
                         "CUDA global {sym} size changed ({gsz} != {expected_sz})"
                     ));
@@ -5405,8 +5854,7 @@ pub unsafe fn quiesce_and_stage_gpu_snapshot(
                 let drc = orig_dtoh(gbytes.as_mut_ptr() as *mut c_void, gptr, gsz);
                 if drc != CUDA_SUCCESS {
                     let _ = orig_set_ctx(saved_caller_ctx);
-                    drop(payload_file);
-                    let _ = std::fs::remove_file(&payload_stage_path);
+                    sink.cleanup_on_err();
                     return Err(format!(
                         "cuMemcpyDtoH_v2(global {sym}) failed during GPU capture: {drc}"
                     ));
@@ -5451,8 +5899,7 @@ pub unsafe fn quiesce_and_stage_gpu_snapshot(
             let qrc = orig_ev_q(ev.real_event as *mut c_void);
             if qrc == CUDA_ERROR_NOT_READY {
                 let _ = orig_set_ctx(saved_caller_ctx);
-                drop(payload_file);
-                let _ = std::fs::remove_file(&payload_stage_path);
+                sink.cleanup_on_err();
                 return Err("CUDA event still not ready after context synchronization".into());
             }
             if qrc == CUDA_SUCCESS && ev.ever_recorded {
@@ -5505,8 +5952,6 @@ pub unsafe fn quiesce_and_stage_gpu_snapshot(
         .unwrap_or_default();
 
     let _ = orig_set_ctx(saved_caller_ctx);
-    let _ = payload_file.flush();
-    drop(payload_file);
 
     let state = GpuCheckpointState {
         device_name,
@@ -5533,38 +5978,62 @@ pub unsafe fn quiesce_and_stage_gpu_snapshot(
 
     let meta_bytes = bincode::serialize(&state)
         .map_err(|e| format!("serializing staged GPU metadata failed: {e}"))?;
-    if let Err(e) = std::fs::write(&meta_stage_path, &meta_bytes) {
-        let _ = std::fs::remove_file(&payload_stage_path);
-        return Err(format!("writing staged GPU metadata failed: {e}"));
-    }
 
-    let meta_str = meta_stage_path.display().to_string();
-    let payload_str = payload_stage_path.display().to_string();
-    if let Some(prev) = led.staged_file.replace(meta_str.clone()) {
-        let _ = std::fs::remove_file(prev);
+    match sink {
+        GpuPayloadSink::Ram(payload_bytes) => Ok(Some(GpuStageOutput::Ram {
+            meta_bytes,
+            payload_bytes,
+        })),
+        GpuPayloadSink::Disk {
+            mut file,
+            payload_path,
+            meta_path,
+        } => {
+            let _ = file.flush();
+            drop(file);
+            if let Err(e) = std::fs::write(&meta_path, &meta_bytes) {
+                let _ = std::fs::remove_file(&payload_path);
+                return Err(format!("writing staged GPU metadata failed: {e}"));
+            }
+            let meta_str = meta_path.display().to_string();
+            let payload_str = payload_path.display().to_string();
+            if let Some(prev) = led.staged_file.replace(meta_str.clone()) {
+                let _ = std::fs::remove_file(prev);
+            }
+            if let Some(prev_p) = led.staged_payload_file.replace(payload_str) {
+                let _ = std::fs::remove_file(prev_p);
+            }
+            Ok(Some(GpuStageOutput::Disk(meta_str)))
+        }
     }
-    if let Some(prev_p) = led.staged_payload_file.replace(payload_str) {
-        let _ = std::fs::remove_file(prev_p);
-    }
-    Ok(Some(meta_str))
 }
 
 pub unsafe fn relocate_shared_gpu_nt_handles_above_watermark(
     max_pinned_slot: u64,
     local_spacers: &mut Vec<HANDLE>,
+    shm_inline_override: Option<&[u8]>,
 ) -> Result<Vec<SharedGpuExtentSpec>, String> {
     let _g = ReentrancyGuard::force_enter();
-    let Ok(path) = std::env::var(ENV_GPU_SHARED_EXTENTS_FILE) else {
+    let raw = if let Some(ovr) = shm_inline_override.filter(|b| !b.is_empty()) {
+        ovr.to_vec()
+    } else if let Ok(inline) = std::env::var(ENV_GPU_SHARED_EXTENTS_INLINE) {
+        if inline.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        inline.into_bytes()
+    } else if let Ok(path) = std::env::var(ENV_GPU_SHARED_EXTENTS_FILE) {
+        if path.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let b = std::fs::read(&path)
+            .map_err(|e| format!("reading shared GPU extent spec file {path} failed: {e}"))?;
+        let _ = std::fs::remove_file(&path);
+        b
+    } else {
         return Ok(Vec::new());
     };
-    if path.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let raw = std::fs::read(&path)
-        .map_err(|e| format!("reading shared GPU extent spec file {path} failed: {e}"))?;
-    let _ = std::fs::remove_file(&path);
     let mut specs: Vec<SharedGpuExtentSpec> = serde_json::from_slice(&raw)
-        .map_err(|e| format!("parsing shared GPU extent spec file {path} failed: {e}"))?;
+        .map_err(|e| format!("parsing shared GPU extent specs failed: {e}"))?;
     for spec in &mut specs {
         if let SharedGpuHandleKind::Win32NtHandle {
             ref mut duplicated_handle_value,
@@ -5752,6 +6221,76 @@ impl Drop for RehydrateGateGuard {
     }
 }
 
+unsafe fn stream_extent_from_blob_to_vram(
+    payload_blob: &[u8],
+    target_ext: &GpuVmmExtentMeta,
+    orig_htod: CuMemcpyHtoDV2Fn,
+    dst_dptr: u64,
+) -> Result<(), String> {
+    let mut cursor = 0u64;
+    for chunk in &target_ext.chunks {
+        if chunk.offset != cursor {
+            return Err(format!(
+                "non-contiguous GPU VRAM chunk offset {} (expected {}) in extent {}",
+                chunk.offset, cursor, target_ext.extent_id
+            ));
+        }
+        let clen = chunk.len as usize;
+        let end = chunk
+            .offset
+            .checked_add(chunk.len as u64)
+            .ok_or_else(|| "GPU chunk offset overflow".to_string())?;
+        if end > target_ext.size {
+            return Err(format!(
+                "GPU chunk exceeds extent {} size {}",
+                target_ext.extent_id, target_ext.size
+            ));
+        }
+        let Some(poff) = chunk.payload_offset else {
+            return Err(format!(
+                "missing in-memory payload offset for GPU extent 0x{:x}+0x{:x}",
+                target_ext.dptr, chunk.offset
+            ));
+        };
+        let pstart = poff as usize;
+        let pend = pstart
+            .checked_add(clen)
+            .ok_or_else(|| "GPU payload slice overflow".to_string())?;
+        if pend > payload_blob.len() {
+            return Err(format!(
+                "truncated in-memory GPU payload for extent 0x{:x}+0x{:x}",
+                target_ext.dptr, chunk.offset
+            ));
+        }
+        let slice = &payload_blob[pstart..pend];
+        if *blake3::hash(slice).as_bytes() != chunk.blake3 {
+            return Err(format!(
+                "BLAKE3 integrity mismatch on migrated GPU VRAM chunk at 0x{:x}+0x{:x}",
+                target_ext.dptr, chunk.offset
+            ));
+        }
+        let urc = orig_htod(
+            dst_dptr + chunk.offset,
+            slice.as_ptr() as *const c_void,
+            clen,
+        );
+        if urc != CUDA_SUCCESS {
+            return Err(format!(
+                "cuMemcpyHtoD_v2 failed at 0x{:x}+0x{:x}: {urc}",
+                dst_dptr, chunk.offset
+            ));
+        }
+        cursor += chunk.len as u64;
+    }
+    if cursor != target_ext.size {
+        return Err(format!(
+            "incomplete migrated GPU extent 0x{:x}: restored {cursor} of {} bytes",
+            target_ext.dptr, target_ext.size
+        ));
+    }
+    Ok(())
+}
+
 pub unsafe fn rehydrate_cuda_state_inproc(
     chain: &[(PathBuf, VerifiedImage)],
     shared_specs: &[SharedGpuExtentSpec],
@@ -5762,6 +6301,23 @@ pub unsafe fn rehydrate_cuda_state_inproc(
     let Some(ref gs) = leaf_img.metadata.gpu_state else {
         return Ok((0, 0));
     };
+    rehydrate_cuda_state_core(gs, Some(chain), None, shared_specs)
+}
+
+pub unsafe fn rehydrate_cuda_state_inproc_from_memory(
+    gs: &GpuCheckpointState,
+    mutable_payload: &[u8],
+    shared_specs: &[SharedGpuExtentSpec],
+) -> Result<(usize, u64), String> {
+    rehydrate_cuda_state_core(gs, None, Some(mutable_payload), shared_specs)
+}
+
+unsafe fn rehydrate_cuda_state_core(
+    gs: &GpuCheckpointState,
+    chain_opt: Option<&[(PathBuf, VerifiedImage)]>,
+    mem_payload_opt: Option<&[u8]>,
+    shared_specs: &[SharedGpuExtentSpec],
+) -> Result<(usize, u64), String> {
 
     let _g = ReentrancyGuard::force_enter();
     let _vm_tag = CudaDriverCallGuard::enter();
@@ -5896,7 +6452,16 @@ pub unsafe fn rehydrate_cuda_state_inproc(
         if gs.device_uuid != [0u8; 16] {
             let mut cur_uuid = [0u8; 16];
             if orig_dev_uuid(&mut cur_uuid, cu_dev) == CUDA_SUCCESS && cur_uuid != gs.device_uuid {
-                return Err("host GPU UUID does not match checkpointed GPU UUID".into());
+                let portable_ok = std::env::var(ntcr_ipc::ENV_ALLOW_PORTABLE_CUDA)
+                    .map(|v| v == "1")
+                    .unwrap_or(false)
+                    && gs
+                        .modules
+                        .iter()
+                        .all(|m| is_portable_ptx_image(&m.image_bytes));
+                if !portable_ok {
+                    return Err("host GPU UUID does not match checkpointed GPU UUID".into());
+                }
             }
         }
 
@@ -5941,18 +6506,29 @@ pub unsafe fn rehydrate_cuda_state_inproc(
         });
     }
 
+    let dev0 = led.contexts.first().map(|c| c.device_ordinal).unwrap_or(0);
+    let host_gran = query_vmm_granularity_for_device(dev0)
+        .map_err(|rc| format!("cuMemGetAllocationGranularity failed: {rc}"))?;
     let gran = if gs.vmm_granularity != 0 {
-        gs.vmm_granularity
+        if host_gran != 0 && (gs.vmm_granularity % host_gran != 0) {
+            for ext in &gs.extents {
+                if ext.size % host_gran != 0 || ext.dptr % host_gran != 0 {
+                    return Err(format!(
+                        "GPU extent 0x{:x} (size=0x{:x}) incompatible with destination VMM granularity 0x{:x}",
+                        ext.dptr, ext.size, host_gran
+                    ));
+                }
+            }
+        }
+        gs.vmm_granularity.max(host_gran)
     } else {
-        let dev0 = led.contexts.first().map(|c| c.device_ordinal).unwrap_or(0);
-        let g = query_vmm_granularity_for_device(dev0)
-            .map_err(|rc| format!("cuMemGetAllocationGranularity failed: {rc}"))?;
-        led.vmm_granularity = g;
-        g
+        host_gran
     };
+    led.vmm_granularity = gran;
 
+    let chain_len = chain_opt.map(|c| c.len()).unwrap_or(0);
     let mut open_files: Vec<Option<(File, u64, u64)>> =
-        (0..chain.len()).map(|_| None).collect();
+        (0..chain_len).map(|_| None).collect();
     let mut scratch = vec![0u8; GPU_CHUNK_BYTES];
     let mut shared_imported_extents = 0usize;
     let mut shared_imported_bytes = 0u64;
@@ -6085,14 +6661,21 @@ pub unsafe fn rehydrate_cuda_state_inproc(
                 return Err(format!("cuMemSetAccess(RW) failed at 0x{:x}: {arc}", ext.dptr));
             }
 
-            if let Err(e) = stream_extent_from_chain_to_vram(
-                chain,
-                &mut open_files,
-                ext,
-                orig_htod,
-                got_dptr,
-                &mut scratch,
-            ) {
+            let stream_res = if let Some(blob) = mem_payload_opt {
+                stream_extent_from_blob_to_vram(blob, ext, orig_htod, got_dptr)
+            } else if let Some(chain) = chain_opt {
+                stream_extent_from_chain_to_vram(
+                    chain,
+                    &mut open_files,
+                    ext,
+                    orig_htod,
+                    got_dptr,
+                    &mut scratch,
+                )
+            } else {
+                Err("no GPU payload source supplied".into())
+            };
+            if let Err(e) = stream_res {
                 let _ = orig_mem_unmap(got_dptr, ext.size as usize);
                 let _ = orig_mem_rel(new_phys);
                 let _ = orig_addr_free(got_dptr, ext.size as usize);

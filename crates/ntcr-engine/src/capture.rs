@@ -1516,6 +1516,12 @@ fn checkpoint_process_inner_hooks_ext(
                     .ok()
             });
             let file_size = fs::metadata(&rm.full_path).map(|m| m.len()).unwrap_or(0);
+            let text_blake3 = ntcr_sys::inspect_remote_pe_reloc_metadata(h_proc.0, rm.base, rm.size)
+                .or_else(|| {
+                    ntcr_sys::inspect_remote_pe_reloc_metadata(clone_handle, rm.base, rm.size)
+                })
+                .map(|m| m.text_blake3)
+                .unwrap_or([0u8; 32]);
 
             modules.push(ModuleRecord {
                 full_path: rm.full_path.clone(),
@@ -1529,6 +1535,7 @@ fn checkpoint_process_inner_hooks_ext(
                 security_cookie_value,
                 tls_index_va: pe.as_ref().and_then(|p| p.tls_index_va),
                 tls_template_len: pe.as_ref().map(|p| p.tls_template_len).unwrap_or(0),
+                text_blake3,
             });
         }
 
@@ -1626,6 +1633,7 @@ fn checkpoint_process_inner_hooks_ext(
             probe_ctx_owned.as_ref(),
             &shared_section_views,
             parent_image_path,
+            None,
             out_path,
             &frozen_write_watch,
         )?;
@@ -2280,6 +2288,7 @@ fn capture_va_from_clone(
     probe_ctx: Option<&LateAttachProbeContext>,
     shared_section_views: &[ntcr_format::SharedSectionViewRecord],
     parent_path: Option<&Path>,
+    in_memory_parent: Option<&InMemoryMigrationParent>,
     out_path: &Path,
     frozen_write_watch: &HashMap<(u64, u64), Vec<u64>>,
 ) -> Result<(
@@ -2301,7 +2310,12 @@ fn capture_va_from_clone(
     let mut inc_ref = None;
     let mut ww_epoch_matches = false;
 
-    if let Some(pp) = parent_path {
+    if let Some(mem_p) = in_memory_parent {
+        parent_cow_extents = mem_p.cow_extents.clone();
+        parent_cow_hashes = mem_p.cow_page_hashes.clone();
+        let cur_ep = runtime_state.map(|s| s.write_watch_epoch).unwrap_or(0);
+        ww_epoch_matches = mem_p.write_watch_epoch != 0 && mem_p.write_watch_epoch == cur_ep;
+    } else if let Some(pp) = parent_path {
         let ancestry = load_parent_ancestry(pp)?;
         let out_abs = canonical_or_abs_capture_path(out_path);
         for (anc_p, _) in &ancestry {
@@ -3230,4 +3244,997 @@ pub fn predump_process(
         leaf_image_path: leaf_str,
         rounds: round_receipts,
     })
+}
+
+pub(crate) struct InMemoryMigrationParent {
+    pub write_watch_epoch: u64,
+    pub cow_extents: HashMap<u64, (u64, u64, Vec<SubPageProtection>)>,
+    pub cow_page_hashes: HashMap<u64, [u8; 32]>,
+}
+
+pub(crate) struct MigrationRound0Capture {
+    pub os_version: String,
+    pub os_build: u32,
+    pub exe_path: String,
+    pub exe_size: u64,
+    pub exe_blake3: [u8; 32],
+    pub working_dir: String,
+    pub modules: Vec<ModuleRecord>,
+    pub cow_extents: Vec<CowExtentInput>,
+    pub baseline: InMemoryMigrationParent,
+    pub sealed_gpu_state: Option<ntcr_format::GpuCheckpointState>,
+    pub sealed_gpu_payload: Vec<u8>,
+    pub parent_gpu_hints: Vec<ParentGpuExtentHint>,
+}
+
+pub(crate) struct MigrationPrecopyDelta {
+    pub dirty_pages: Vec<DirtyPageInput>,
+    pub unmapped_extents: Vec<(u64, u64)>,
+}
+
+pub(crate) struct MigrationCutoverCapture {
+    pub metadata: ntcr_format::ImageMetadata,
+    pub new_cow_extents: Vec<CowExtentInput>,
+    pub final_dirty_pages: Vec<DirtyPageInput>,
+    pub non_image_private_allocs: Vec<PrivateAllocationInput>,
+    pub image_data_payload: Vec<u8>,
+    pub gpu_mutable_payload: Vec<u8>,
+}
+
+pub(crate) struct FrozenMigrationSourceGuard {
+    pid: u32,
+    h_proc: AutoHandle,
+    _pid_lock: PidCheckpointGuard,
+    suspended: bool,
+    ctl_armed: bool,
+    retired: bool,
+}
+
+impl FrozenMigrationSourceGuard {
+    pub(crate) fn abort_and_resume(&mut self) {
+        if self.retired {
+            return;
+        }
+        if self.suspended {
+            unsafe {
+                let _ = NtResumeProcess(self.h_proc.0 .0);
+            }
+            self.suspended = false;
+        }
+        if self.ctl_armed {
+            self.ctl_armed = false;
+            let _ = query_control_pipe(self.pid, &ControlRequest::ResumeExecution);
+        }
+    }
+
+    pub(crate) fn commit_and_retire(&mut self) -> Result<()> {
+        if self.retired {
+            return Ok(());
+        }
+        self.ctl_armed = false;
+        self.suspended = false;
+        self.retired = true;
+        unsafe {
+            windows::Win32::System::Threading::TerminateProcess(self.h_proc.0, 0)
+                .with_context(|| format!("TerminateProcess({}) on migrated source failed", self.pid))?;
+            let _ = WaitForSingleObject(self.h_proc.0, 5000);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FrozenMigrationSourceGuard {
+    fn drop(&mut self) {
+        if !self.retired {
+            self.abort_and_resume();
+        }
+    }
+}
+
+unsafe fn read_named_shm_meta_and_payload(
+    shm_name: &str,
+    meta_len: usize,
+    payload_len: usize,
+) -> Result<(ntcr_format::GpuCheckpointState, Vec<u8>)> {
+    use windows::Win32::System::Memory::{OpenFileMappingW, FILE_MAP_READ};
+    let total = meta_len
+        .checked_add(payload_len)
+        .ok_or_else(|| anyhow::anyhow!("GPU SHM total len overflow"))?
+        .max(4096);
+    let wide = encode_wide_z(shm_name);
+    let h_map = OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(wide.as_ptr()))
+        .with_context(|| format!("OpenFileMappingW({shm_name}) failed"))?;
+    let auto_map = AutoHandle(h_map);
+    let mv = MapViewOfFile(auto_map.0, FILE_MAP_READ, 0, 0, total);
+    if mv.Value.is_null() {
+        bail!("MapViewOfFile({shm_name}) returned null");
+    }
+    let base = mv.Value as *const u8;
+    let meta_vec = std::slice::from_raw_parts(base, meta_len).to_vec();
+    let payload_vec = if payload_len > 0 {
+        std::slice::from_raw_parts(base.add(meta_len), payload_len).to_vec()
+    } else {
+        Vec::new()
+    };
+    let _ = UnmapViewOfFile(mv);
+    let state: ntcr_format::GpuCheckpointState =
+        bincode::deserialize(&meta_vec).context("deserializing GPU SHM metadata")?;
+    Ok((state, payload_vec))
+}
+
+pub(crate) fn capture_migration_round0_in_memory(pid: u32) -> Result<MigrationRound0Capture> {
+    let _pid_lock = PidCheckpointGuard::acquire(&[pid])?;
+    let access = PROCESS_VM_READ
+        | PROCESS_VM_OPERATION
+        | PROCESS_QUERY_INFORMATION
+        | PROCESS_CREATE_PROCESS
+        | PROCESS_DUP_HANDLE
+        | PROCESS_SUSPEND_RESUME;
+    let h_proc = AutoHandle(
+        unsafe { OpenProcess(access, false, pid) }
+            .with_context(|| format!("OpenProcess({pid}) failed in migration Round 0"))?,
+    );
+
+    let (sealed_gpu_state, sealed_gpu_payload, parent_gpu_hints) =
+        match query_control_pipe_checked(pid, &ControlRequest::ExportSealedGpuShm)? {
+            Some(ControlResponse::SealedGpuExported {
+                has_cuda: true,
+                shm_name: Some(shm),
+                meta_len,
+                payload_len,
+                ..
+            }) => {
+                let (gs, payload) =
+                    unsafe { read_named_shm_meta_and_payload(&shm, meta_len, payload_len)? };
+                let hints: Vec<ParentGpuExtentHint> = gs
+                    .extents
+                    .iter()
+                    .map(|e| ParentGpuExtentHint {
+                        extent_id: e.extent_id,
+                        dptr: e.dptr,
+                        size: e.size,
+                        immutable_sealed: e.immutable_sealed,
+                        lineage_id: e.lineage_id,
+                        chunk_digests: e.chunks.iter().map(|c| c.blake3).collect(),
+                    })
+                    .collect();
+                (Some(gs), payload, hints)
+            }
+            Some(ControlResponse::SealedGpuExported { .. }) => (None, Vec::new(), Vec::new()),
+            None => bail!(
+                "live migration requires a WinCR-instrumented target process (pid {pid} has no runtime control channel)"
+            ),
+            Some(other) => bail!("unexpected Round-0 GPU export response: {other:?}"),
+        };
+
+    let runtime_state = match query_control_pipe_checked(pid, &ControlRequest::QueryRuntimeState)? {
+        Some(ControlResponse::State(st)) => st,
+        other => bail!("unexpected QueryRuntimeState response on pid {pid}: {other:?}"),
+    };
+
+    let exe_path = get_process_exe_path(h_proc.0)?;
+    let exe_bytes = fs::read(&exe_path).with_context(|| format!("reading exe {exe_path}"))?;
+    let exe_size = exe_bytes.len() as u64;
+    let exe_blake3 = *blake3::hash(&exe_bytes).as_bytes();
+    let (_, working_dir, _) = read_remote_process_params(h_proc.0).unwrap_or_default();
+
+    unsafe {
+        let rc = NtSuspendProcess(h_proc.0 .0);
+        if rc != 0 {
+            bail!("NtSuspendProcess({pid}) failed in Round 0: 0x{:08x}", rc as u32);
+        }
+    }
+    let mut suspend_guard = Some(ProcessSuspendGuard::new(h_proc.0, true));
+
+    let peb_addr = query_peb_address(h_proc.0).unwrap_or(0);
+    let saved_process_heap = if peb_addr != 0 {
+        read_remote_u64(h_proc.0, peb_addr + 0x30).unwrap_or(0)
+    } else {
+        0
+    };
+    let raw_modules = walk_remote_peb_modules(h_proc.0)?;
+    let mut snap = HPSS::default();
+    let pss_flags = PSS_CAPTURE_FLAGS(
+        PSS_CAPTURE_VA_CLONE.0
+            | PSS_CAPTURE_VA_SPACE.0
+            | PSS_CAPTURE_THREADS.0
+            | PSS_CAPTURE_THREAD_CONTEXT.0,
+    );
+    let pss_rc = unsafe { PssCaptureSnapshot(h_proc.0, pss_flags, CONTEXT_ALL_AMD64, &mut snap) };
+    if pss_rc != 0 {
+        bail!("PssCaptureSnapshot failed in Round 0 with win32 code {pss_rc}");
+    }
+
+    let res = (|| -> Result<MigrationRound0Capture> {
+        let mut clone_info = PssVaCloneInfo {
+            va_clone_handle: HANDLE::default(),
+        };
+        let qrc = unsafe {
+            PssQuerySnapshot(
+                snap,
+                PSS_QUERY_INFORMATION_CLASS(1),
+                &mut clone_info as *mut _ as *mut c_void,
+                size_of::<PssVaCloneInfo>() as u32,
+            )
+        };
+        if qrc != 0 || clone_info.va_clone_handle.is_invalid() {
+            bail!("PssQuerySnapshot(VA_CLONE) failed in Round 0: {qrc}");
+        }
+        let clone_handle = clone_info.va_clone_handle;
+
+        let mut modules: Vec<ModuleRecord> = Vec::with_capacity(raw_modules.len());
+        for (idx, rm) in raw_modules.iter().enumerate() {
+            let basename_lower = rm
+                .full_path
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&rm.full_path)
+                .to_ascii_lowercase();
+            if basename_lower == "ntcr_probe.dll" {
+                continue;
+            }
+            let tier = classify_module_tier(&rm.full_path, &basename_lower, idx == 0);
+            let pe = inspect_remote_pe(h_proc.0, rm.base)
+                .or_else(|_| inspect_remote_pe(clone_handle, rm.base))
+                .ok();
+            let security_cookie_va = pe.as_ref().and_then(|p| p.security_cookie_va);
+            let security_cookie_value = security_cookie_va.and_then(|va| {
+                read_remote_u64(h_proc.0, va)
+                    .or_else(|_| read_remote_u64(clone_handle, va))
+                    .ok()
+            });
+            let file_size = fs::metadata(&rm.full_path).map(|m| m.len()).unwrap_or(0);
+            let text_blake3 =
+                ntcr_sys::inspect_remote_pe_reloc_metadata(h_proc.0, rm.base, rm.size)
+                    .or_else(|| {
+                        ntcr_sys::inspect_remote_pe_reloc_metadata(clone_handle, rm.base, rm.size)
+                    })
+                    .map(|m| m.text_blake3)
+                    .unwrap_or([0u8; 32]);
+            modules.push(ModuleRecord {
+                full_path: rm.full_path.clone(),
+                basename_lower,
+                base: rm.base,
+                size: rm.size,
+                pe_timestamp: pe.as_ref().map(|p| p.timestamp).unwrap_or(0),
+                file_size,
+                tier,
+                security_cookie_va,
+                security_cookie_value,
+                tls_index_va: pe.as_ref().and_then(|p| p.tls_index_va),
+                tls_template_len: pe.as_ref().map(|p| p.tls_template_len).unwrap_or(0),
+                text_blake3,
+            });
+        }
+
+        let (threads, excluded_stack_bases) = walk_pss_threads(
+            snap,
+            h_proc.0,
+            clone_handle,
+            runtime_state.control_tid,
+            Some(&runtime_state),
+            &modules,
+        )?;
+
+        let mut candidate_ww_epoch = 0u64;
+        let ep = csprng_u64_nonzero()?;
+        let mut any_ww = false;
+        for &(ebase, esize) in runtime_state
+            .heap_arena_extents
+            .iter()
+            .chain(runtime_state.valloc_arena_extents.iter())
+        {
+            let aligned_sz = align_up_4k(esize);
+            if ebase != 0
+                && aligned_sz > 0
+                && query_remote_write_watch(h_proc.0, ebase, aligned_sz, true).is_some()
+            {
+                any_ww = true;
+            }
+        }
+        if any_ww {
+            candidate_ww_epoch = ep;
+        }
+
+        drop(suspend_guard.take());
+        if candidate_ww_epoch != 0 {
+            let _ = query_control_pipe_checked(
+                pid,
+                &ControlRequest::SetWriteWatchEpoch {
+                    epoch: candidate_ww_epoch,
+                },
+            );
+        }
+
+        let thread_stack_bases: Vec<u64> = threads
+            .iter()
+            .filter_map(|t| {
+                if t.deallocation_stack != 0 {
+                    Some(t.deallocation_stack)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut dedup = KernelObjectDeduplicator::new();
+        let shared_views = capture_process_handles_with_probe(
+            clone_handle,
+            pid,
+            Some(&runtime_state),
+            &[],
+            None,
+            &mut dedup,
+        )
+        .map(|ho| ho.shared_section_views)
+        .unwrap_or_default();
+
+        let (cow_extents, _, _, _, _, _, _, _, _) = capture_va_from_clone(
+            clone_handle,
+            peb_addr,
+            saved_process_heap,
+            sealed_gpu_state.is_some(),
+            &threads,
+            &excluded_stack_bases,
+            &modules,
+            &thread_stack_bases,
+            Some(&runtime_state),
+            None,
+            &shared_views,
+            None,
+            None,
+            Path::new("__in_memory_round0__"),
+            &HashMap::new(),
+        )?;
+
+        let mut base_extents = HashMap::new();
+        let mut base_hashes = HashMap::new();
+        for ext in &cow_extents {
+            let sz = align_up_4k(ext.bytes.len() as u64);
+            base_extents.insert(
+                ext.allocation_base,
+                (sz, ext.extent_gen, ext.sub_protections.clone()),
+            );
+            for (pi, page) in ext.bytes.chunks(PAGE_SIZE as usize).enumerate() {
+                if page.len() == PAGE_SIZE as usize {
+                    let pva = ext.allocation_base + (pi as u64) * PAGE_SIZE;
+                    base_hashes.insert(pva, *blake3::hash(page).as_bytes());
+                }
+            }
+        }
+
+        let (os_version, os_build) = query_os_version();
+        Ok(MigrationRound0Capture {
+            os_version,
+            os_build,
+            exe_path,
+            exe_size,
+            exe_blake3,
+            working_dir,
+            modules,
+            cow_extents,
+            baseline: InMemoryMigrationParent {
+                write_watch_epoch: candidate_ww_epoch,
+                cow_extents: base_extents,
+                cow_page_hashes: base_hashes,
+            },
+            sealed_gpu_state,
+            sealed_gpu_payload,
+            parent_gpu_hints,
+        })
+    })();
+
+    unsafe {
+        let _ = PssFreeSnapshot(GetCurrentProcess(), snap);
+    }
+    res
+}
+
+pub(crate) fn capture_migration_precopy_delta_in_memory(
+    pid: u32,
+    baseline: &mut InMemoryMigrationParent,
+) -> Result<MigrationPrecopyDelta> {
+    let _pid_lock = PidCheckpointGuard::acquire(&[pid])?;
+    let access = PROCESS_VM_READ | PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION;
+    let h_proc = AutoHandle(
+        unsafe { OpenProcess(access, false, pid) }
+            .with_context(|| format!("OpenProcess({pid}) failed in pre-copy round"))?,
+    );
+    let st = match query_control_pipe_checked(pid, &ControlRequest::QueryRuntimeState)? {
+        Some(ControlResponse::State(s)) => s,
+        other => bail!("unexpected QueryRuntimeState response in pre-copy round: {other:?}"),
+    };
+    let live_gens: HashMap<u64, u64> = st.extent_generations.iter().copied().collect();
+    let live_bases: HashSet<u64> = st
+        .heap_arena_extents
+        .iter()
+        .chain(st.valloc_arena_extents.iter())
+        .map(|&(b, _)| b)
+        .collect();
+
+    let mut unmapped_extents = Vec::new();
+    let stale_bases: Vec<(u64, u64)> = baseline
+        .cow_extents
+        .iter()
+        .filter_map(|(&b, &(sz, egen, _))| {
+            if egen != 0 && (!live_bases.contains(&b) || live_gens.get(&b).copied() != Some(egen)) {
+                Some((b, sz))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (sb, ssz) in stale_bases {
+        baseline.cow_extents.remove(&sb);
+        let pages = align_up_4k(ssz) / PAGE_SIZE;
+        for pi in 0..pages {
+            baseline.cow_page_hashes.remove(&(sb + pi * PAGE_SIZE));
+        }
+        unmapped_extents.push((sb, ssz));
+    }
+
+    let mut dirty_pages = Vec::new();
+    if baseline.write_watch_epoch == 0 || st.write_watch_epoch != baseline.write_watch_epoch {
+        return Ok(MigrationPrecopyDelta {
+            dirty_pages,
+            unmapped_extents,
+        });
+    }
+
+    for &(ebase, esize) in st
+        .heap_arena_extents
+        .iter()
+        .chain(st.valloc_arena_extents.iter())
+    {
+        let aligned_sz = align_up_4k(esize);
+        let Some(&(bsz, bgen, _)) = baseline.cow_extents.get(&ebase) else {
+            continue;
+        };
+        if bgen == 0 || bsz != aligned_sz || live_gens.get(&ebase).copied() != Some(bgen) {
+            continue;
+        }
+        let Some(daddrs) = query_remote_write_watch(h_proc.0, ebase, aligned_sz, true) else {
+            continue;
+        };
+        for pva in daddrs {
+            if pva < ebase || pva + PAGE_SIZE > ebase + aligned_sz {
+                continue;
+            }
+            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe {
+                VirtualQueryEx(
+                    h_proc.0,
+                    Some(pva as usize as *const c_void),
+                    &mut mbi,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            } == 0
+                || mbi.State != MEM_COMMIT
+                || (mbi.Protect.0 & (PAGE_GUARD.0 | PAGE_NOACCESS.0)) != 0
+            {
+                continue;
+            }
+            let mut page_buf = vec![0u8; PAGE_SIZE as usize];
+            if read_remote_exact(h_proc.0, pva, &mut page_buf).is_ok() {
+                let h = *blake3::hash(&page_buf).as_bytes();
+                if baseline.cow_page_hashes.get(&pva) != Some(&h) {
+                    baseline.cow_page_hashes.insert(pva, h);
+                    dirty_pages.push(DirtyPageInput {
+                        page_va: pva,
+                        protect: mbi.Protect.0,
+                        bytes: page_buf,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(MigrationPrecopyDelta {
+        dirty_pages,
+        unmapped_extents,
+    })
+}
+
+pub(crate) fn freeze_and_capture_migration_cutover_in_memory(
+    pid: u32,
+    baseline: &InMemoryMigrationParent,
+    parent_gpu_hints: &[ParentGpuExtentHint],
+    on_before_quiesce: &mut dyn FnMut() -> Result<()>,
+    on_after_suspend: &mut dyn FnMut() -> Result<()>,
+) -> Result<(MigrationCutoverCapture, FrozenMigrationSourceGuard)> {
+    let pid_lock = PidCheckpointGuard::acquire(&[pid])?;
+    let access = PROCESS_VM_READ
+        | PROCESS_VM_OPERATION
+        | PROCESS_QUERY_INFORMATION
+        | PROCESS_CREATE_PROCESS
+        | PROCESS_DUP_HANDLE
+        | PROCESS_SUSPEND_RESUME
+        | windows::Win32::System::Threading::PROCESS_TERMINATE
+        | windows::Win32::System::Threading::PROCESS_SYNCHRONIZE;
+    let h_proc = AutoHandle(
+        unsafe { OpenProcess(access, false, pid) }
+            .with_context(|| format!("OpenProcess({pid}) failed in migration cutover"))?,
+    );
+
+    on_before_quiesce()?;
+
+    let runtime_state = match query_control_pipe_checked(
+        pid,
+        &ControlRequest::PrepareMigrationCutoverShm {
+            parent_gpu_hints: parent_gpu_hints.to_vec(),
+        },
+    )? {
+        Some(ControlResponse::Prepared(st)) => st,
+        None => bail!("target pid {pid} lost runtime control channel at cutover"),
+        Some(other) => bail!("unexpected PrepareMigrationCutoverShm response: {other:?}"),
+    };
+
+    let mut frozen_guard = FrozenMigrationSourceGuard {
+        pid,
+        h_proc,
+        _pid_lock: pid_lock,
+        suspended: false,
+        ctl_armed: true,
+        retired: false,
+    };
+
+    unsafe {
+        let rc = NtSuspendProcess(frozen_guard.h_proc.0 .0);
+        if rc != 0 {
+            bail!("NtSuspendProcess({pid}) failed at cutover: 0x{:08x}", rc as u32);
+        }
+    }
+    frozen_guard.suspended = true;
+
+    on_after_suspend()?;
+
+    if let Some(ref reason) = runtime_state.gpu_unsupported_reason {
+        bail!("CUDA live migration blocked (fail-closed): {reason}");
+    }
+
+    let (gpu_state, gpu_mutable_payload) = if let Some(ref shm_name) = runtime_state.gpu_staged_shm_name
+    {
+        let (gs, payload) = unsafe {
+            read_named_shm_meta_and_payload(
+                shm_name,
+                runtime_state.gpu_staged_shm_meta_len,
+                runtime_state.gpu_staged_shm_payload_len,
+            )?
+        };
+        (Some(gs), payload)
+    } else {
+        (None, Vec::new())
+    };
+
+    let exe_path = get_process_exe_path(frozen_guard.h_proc.0)?;
+    let exe_bytes = fs::read(&exe_path).with_context(|| format!("reading exe {exe_path}"))?;
+    let exe_size = exe_bytes.len() as u64;
+    let exe_blake3 = *blake3::hash(&exe_bytes).as_bytes();
+
+    let peb_addr = query_peb_address(frozen_guard.h_proc.0).unwrap_or(0);
+    let saved_process_heap = if peb_addr != 0 {
+        read_remote_u64(frozen_guard.h_proc.0, peb_addr + 0x30).unwrap_or(0)
+    } else {
+        0
+    };
+    let (command_line, working_dir, environment_block) =
+        read_remote_process_params(frozen_guard.h_proc.0).unwrap_or_default();
+
+    let mut dedup = KernelObjectDeduplicator::new();
+    let handle_out = capture_process_handles_with_probe(
+        frozen_guard.h_proc.0,
+        pid,
+        Some(&runtime_state),
+        &[],
+        None,
+        &mut dedup,
+    )?;
+    let mut handles = handle_out.handles;
+    let shared_sections = handle_out.shared_sections;
+    let shared_section_views = handle_out.shared_section_views;
+    let console_state = handle_out.console_state;
+    let raw_modules = walk_remote_peb_modules(frozen_guard.h_proc.0)?;
+
+    let pss_flags = PSS_CAPTURE_FLAGS(
+        PSS_CAPTURE_VA_CLONE.0
+            | PSS_CAPTURE_VA_SPACE.0
+            | PSS_CAPTURE_THREADS.0
+            | PSS_CAPTURE_THREAD_CONTEXT.0
+            | PSS_CAPTURE_HANDLES.0,
+    );
+    let mut snap = HPSS::default();
+    let pss_rc = unsafe {
+        PssCaptureSnapshot(
+            frozen_guard.h_proc.0,
+            pss_flags,
+            CONTEXT_ALL_AMD64,
+            &mut snap,
+        )
+    };
+    if pss_rc != 0 {
+        bail!("PssCaptureSnapshot failed at cutover with win32 code {pss_rc}");
+    }
+
+    let cut_res = (|| -> Result<MigrationCutoverCapture> {
+        let mut clone_info = PssVaCloneInfo {
+            va_clone_handle: HANDLE::default(),
+        };
+        let qrc = unsafe {
+            PssQuerySnapshot(
+                snap,
+                PSS_QUERY_INFORMATION_CLASS(1),
+                &mut clone_info as *mut _ as *mut c_void,
+                size_of::<PssVaCloneInfo>() as u32,
+            )
+        };
+        if qrc != 0 || clone_info.va_clone_handle.is_invalid() {
+            bail!("PssQuerySnapshot(VA_CLONE) failed at cutover: {qrc}");
+        }
+        let clone_handle = clone_info.va_clone_handle;
+
+        let mut modules: Vec<ModuleRecord> = Vec::with_capacity(raw_modules.len());
+        for (idx, rm) in raw_modules.iter().enumerate() {
+            let basename_lower = rm
+                .full_path
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&rm.full_path)
+                .to_ascii_lowercase();
+            if basename_lower == "ntcr_probe.dll" {
+                continue;
+            }
+            let tier = classify_module_tier(&rm.full_path, &basename_lower, idx == 0);
+            let pe = inspect_remote_pe(frozen_guard.h_proc.0, rm.base)
+                .or_else(|_| inspect_remote_pe(clone_handle, rm.base))
+                .ok();
+            let security_cookie_va = pe.as_ref().and_then(|p| p.security_cookie_va);
+            let security_cookie_value = security_cookie_va.and_then(|va| {
+                read_remote_u64(frozen_guard.h_proc.0, va)
+                    .or_else(|_| read_remote_u64(clone_handle, va))
+                    .ok()
+            });
+            let file_size = fs::metadata(&rm.full_path).map(|m| m.len()).unwrap_or(0);
+            let text_blake3 = ntcr_sys::inspect_remote_pe_reloc_metadata(
+                frozen_guard.h_proc.0,
+                rm.base,
+                rm.size,
+            )
+            .or_else(|| ntcr_sys::inspect_remote_pe_reloc_metadata(clone_handle, rm.base, rm.size))
+            .map(|m| m.text_blake3)
+            .unwrap_or([0u8; 32]);
+            modules.push(ModuleRecord {
+                full_path: rm.full_path.clone(),
+                basename_lower,
+                base: rm.base,
+                size: rm.size,
+                pe_timestamp: pe.as_ref().map(|p| p.timestamp).unwrap_or(0),
+                file_size,
+                tier,
+                security_cookie_va,
+                security_cookie_value,
+                tls_index_va: pe.as_ref().and_then(|p| p.tls_index_va),
+                tls_template_len: pe.as_ref().map(|p| p.tls_template_len).unwrap_or(0),
+                text_blake3,
+            });
+        }
+
+        let (threads, excluded_stack_bases) = walk_pss_threads(
+            snap,
+            frozen_guard.h_proc.0,
+            clone_handle,
+            runtime_state.control_tid,
+            Some(&runtime_state),
+            &modules,
+        )?;
+        if threads.is_empty() {
+            bail!("captured zero eligible threads at cutover");
+        }
+        let saved_worker_tids: HashSet<u32> = threads.iter().skip(1).map(|t| t.tid).collect();
+        handles.retain(|h| match &h.detail {
+            ntcr_format::HandleDetail::WorkerThread {
+                target_original_tid,
+            } => saved_worker_tids.contains(target_original_tid),
+            _ => true,
+        });
+
+        let mut frozen_write_watch: HashMap<(u64, u64), Vec<u64>> = HashMap::new();
+        for &(ebase, esize) in runtime_state
+            .heap_arena_extents
+            .iter()
+            .chain(runtime_state.valloc_arena_extents.iter())
+        {
+            let aligned_sz = align_up_4k(esize);
+            if ebase != 0 && aligned_sz > 0 {
+                if let Some(dpages) =
+                    query_remote_write_watch(frozen_guard.h_proc.0, ebase, aligned_sz, false)
+                {
+                    frozen_write_watch.insert((ebase, aligned_sz), dpages);
+                }
+            }
+        }
+
+        let thread_stack_bases: Vec<u64> = threads
+            .iter()
+            .filter_map(|t| {
+                if t.deallocation_stack != 0 {
+                    Some(t.deallocation_stack)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let (
+            new_cow_extents,
+            raw_private_allocs,
+            bootstrap_heap_chunks,
+            final_dirty_pages,
+            unmapped_extents,
+            protection_updates,
+            _,
+            _,
+            _,
+        ) = capture_va_from_clone(
+            clone_handle,
+            peb_addr,
+            saved_process_heap,
+            gpu_state.is_some(),
+            &threads,
+            &excluded_stack_bases,
+            &modules,
+            &thread_stack_bases,
+            Some(&runtime_state),
+            None,
+            &shared_section_views,
+            None,
+            Some(baseline),
+            Path::new("__in_memory_cutover__"),
+            &frozen_write_watch,
+        )?;
+
+        let mut final_cow_metas: Vec<ntcr_format::CowExtentMeta> = Vec::new();
+        for (&b, &(sz, egen, ref subs)) in &baseline.cow_extents {
+            if !unmapped_extents.iter().any(|&(ub, _)| ub == b) {
+                final_cow_metas.push(ntcr_format::CowExtentMeta {
+                    allocation_base: b,
+                    size: sz,
+                    extent_gen: egen,
+                    executable: false,
+                    toc_section_id: 0,
+                    file_offset: 0,
+                    sub_protections: subs.clone(),
+                    blake3: [0u8; 32],
+                });
+            }
+        }
+        for ext in &new_cow_extents {
+            final_cow_metas.retain(|m| m.allocation_base != ext.allocation_base);
+            final_cow_metas.push(ntcr_format::CowExtentMeta {
+                allocation_base: ext.allocation_base,
+                size: align_up_4k(ext.bytes.len() as u64),
+                extent_gen: ext.extent_gen,
+                executable: ext.executable,
+                toc_section_id: 0,
+                file_offset: 0,
+                sub_protections: ext.sub_protections.clone(),
+                blake3: *blake3::hash(&ext.bytes).as_bytes(),
+            });
+        }
+        final_cow_metas.sort_by_key(|m| m.allocation_base);
+
+        let mut non_image_private_allocs = Vec::new();
+        let mut image_data_payload: Vec<u8> = Vec::new();
+        let mut priv_metas: Vec<ntcr_format::PrivateAllocationMeta> = Vec::new();
+
+        for pa in raw_private_allocs {
+            if pa.is_image_data {
+                let mut span_metas = Vec::with_capacity(pa.committed_spans.len());
+                for sp in pa.committed_spans {
+                    let poff = image_data_payload.len() as u64;
+                    let digest = *blake3::hash(&sp.bytes).as_bytes();
+                    let slen = sp.bytes.len() as u64;
+                    image_data_payload.extend_from_slice(&sp.bytes);
+                    span_metas.push(ntcr_format::CommittedSpanMeta {
+                        base: sp.base,
+                        size: slen,
+                        protect: sp.protect,
+                        allocation_protect: sp.allocation_protect,
+                        payload_offset: poff,
+                        blake3: digest,
+                    });
+                }
+                priv_metas.push(ntcr_format::PrivateAllocationMeta {
+                    allocation_base: pa.allocation_base,
+                    reserve_size: pa.reserve_size,
+                    is_image_data: true,
+                    module_base: pa.module_base,
+                    guard_spans: pa.guard_spans,
+                    committed_spans: span_metas,
+                });
+            } else {
+                let span_metas: Vec<ntcr_format::CommittedSpanMeta> = pa
+                    .committed_spans
+                    .iter()
+                    .map(|sp| ntcr_format::CommittedSpanMeta {
+                        base: sp.base,
+                        size: sp.bytes.len() as u64,
+                        protect: sp.protect,
+                        allocation_protect: sp.allocation_protect,
+                        payload_offset: 0,
+                        blake3: *blake3::hash(&sp.bytes).as_bytes(),
+                    })
+                    .collect();
+                priv_metas.push(ntcr_format::PrivateAllocationMeta {
+                    allocation_base: pa.allocation_base,
+                    reserve_size: pa.reserve_size,
+                    is_image_data: false,
+                    module_base: pa.module_base,
+                    guard_spans: pa.guard_spans.clone(),
+                    committed_spans: span_metas,
+                });
+                non_image_private_allocs.push(pa);
+            }
+        }
+
+        let (tls_bitmap_low, tls_expansion_bitmap) =
+            read_remote_tls_bitmaps(clone_handle, peb_addr);
+        let (os_version, os_build) = query_os_version();
+        let effective_original_pid = if runtime_state.virtual_pid != 0 {
+            runtime_state.virtual_pid
+        } else {
+            pid
+        };
+        let manifest = ImageManifest {
+            schema_version: IMAGE_VERSION,
+            os_version,
+            os_build,
+            arch: "x86_64".into(),
+            exe_path,
+            command_line,
+            working_dir,
+            environment_block,
+            exe_size,
+            exe_blake3,
+            original_pid: effective_original_pid,
+            saved_process_heap,
+            captured_unix_ms: unix_ms(),
+            runtime_instrumented: true,
+            heap_arena_cursor: 0,
+            valloc_arena_cursor: 0,
+            write_watch_epoch: 0,
+            process_cookie: runtime_state.process_cookie,
+            tls_bitmap_low,
+            tls_expansion_bitmap,
+        };
+
+        let saved_handle_values: HashSet<u64> = handles.iter().map(|h| h.handle_value).collect();
+        let iocp_associations: Vec<IocpAssociationRecord> = runtime_state
+            .iocp_associations
+            .iter()
+            .filter(|a| {
+                saved_handle_values.contains(&a.iocp_handle)
+                    && saved_handle_values.contains(&a.file_or_socket_handle)
+            })
+            .map(|a| IocpAssociationRecord {
+                file_or_socket_handle: a.file_or_socket_handle,
+                iocp_handle: a.iocp_handle,
+                completion_key: a.completion_key,
+                completion_notification_flags: a.completion_notification_flags,
+            })
+            .collect();
+        let queued_iocp_packets: Vec<QueuedIocpPacketRecord> = runtime_state
+            .queued_iocp_packets
+            .iter()
+            .filter(|q| saved_handle_values.contains(&q.iocp_handle))
+            .map(|q| QueuedIocpPacketRecord {
+                iocp_handle: q.iocp_handle,
+                key_context: q.key_context,
+                apc_context: q.apc_context,
+                status: q.status,
+                information: q.information,
+            })
+            .collect();
+        let wait_completion_packets: Vec<WaitCompletionPacketRecord> = runtime_state
+            .wait_packets
+            .iter()
+            .filter(|w| {
+                w.iocp_handle != 0
+                    && w.target_object_handle != 0
+                    && saved_handle_values.contains(&w.iocp_handle)
+                    && saved_handle_values.contains(&w.target_object_handle)
+            })
+            .map(|w| WaitCompletionPacketRecord {
+                packet_handle: w.packet_handle,
+                iocp_handle: w.iocp_handle,
+                target_object_handle: w.target_object_handle,
+                key_context: w.key_context,
+                apc_context: w.apc_context,
+                io_status: w.io_status,
+                io_status_information: w.io_status_information,
+                already_signaled: w.already_signaled,
+            })
+            .collect();
+        let pending_accept_ex: Vec<PendingAcceptExRecord> = runtime_state
+            .pending_accept_ex
+            .iter()
+            .map(|p| PendingAcceptExRecord {
+                listen_socket: p.listen_socket,
+                accept_socket: p.accept_socket,
+                output_buf_va: p.output_buf_va,
+                receive_data_len: p.receive_data_len,
+                local_addr_len: p.local_addr_len,
+                remote_addr_len: p.remote_addr_len,
+                overlapped_va: p.overlapped_va,
+            })
+            .collect();
+        let pending_wsa_recv: Vec<PendingWsaRecvRecord> = runtime_state
+            .pending_wsa_recv
+            .iter()
+            .map(|r| PendingWsaRecvRecord {
+                socket: r.socket,
+                buffers: r.buffers.clone(),
+                flags: r.flags,
+                overlapped_va: r.overlapped_va,
+            })
+            .collect();
+
+        let crt_eligible_handles: HashSet<u64> = handles
+            .iter()
+            .filter(|h| {
+                matches!(
+                    h.detail,
+                    ntcr_format::HandleDetail::File { .. }
+                        | ntcr_format::HandleDetail::PipeChannel { .. }
+                        | ntcr_format::HandleDetail::NamedPipeEndpoint { .. }
+                )
+            })
+            .map(|h| h.handle_value)
+            .collect();
+        let crt_fds =
+            read_crt_fds_from_clone(clone_handle, &runtime_state.crt_layouts, &crt_eligible_handles);
+
+        let metadata = ntcr_format::ImageMetadata {
+            manifest,
+            modules,
+            threads,
+            handles,
+            bootstrap_heap_chunks,
+            cow_extents: final_cow_metas,
+            private_allocations: priv_metas,
+            private_payload_section_id: None,
+            incremental_parent: None,
+            dirty_pages: Vec::new(),
+            incremental_payload_section_id: None,
+            unmapped_extents,
+            protection_updates,
+            iocp_associations,
+            queued_iocp_packets,
+            wait_completion_packets,
+            pending_accept_ex,
+            pending_wsa_recv,
+            shared_sections,
+            shared_section_views,
+            console_state,
+            frozen_native_heaps: runtime_state.frozen_native_heaps.clone(),
+            frozen_heap_ranges: runtime_state.frozen_heap_ranges.clone(),
+            crt_fds,
+            late_attach_warnings: Vec::new(),
+            gpu_state,
+            tree_manifest: None,
+        };
+
+        Ok(MigrationCutoverCapture {
+            metadata,
+            new_cow_extents,
+            final_dirty_pages,
+            non_image_private_allocs,
+            image_data_payload,
+            gpu_mutable_payload,
+        })
+    })();
+
+    unsafe {
+        let _ = PssFreeSnapshot(GetCurrentProcess(), snap);
+    }
+    let captured = cut_res?;
+    Ok((captured, frozen_guard))
 }

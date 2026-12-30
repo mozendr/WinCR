@@ -232,6 +232,8 @@ pub struct ModuleRecord {
     pub security_cookie_value: Option<u64>,
     pub tls_index_va: Option<u64>,
     pub tls_template_len: usize,
+    #[serde(default)]
+    pub text_blake3: [u8; 32],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -701,6 +703,15 @@ pub struct ImageMetadata {
     #[serde(default)]
     pub gpu_state: Option<GpuCheckpointState>,
     pub tree_manifest: Option<ProcessTreeManifest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MigrationInprocShmBundle {
+    pub metadata: ImageMetadata,
+    pub private_image_payload: Vec<u8>,
+    pub gpu_mutable_payload: Vec<u8>,
+    pub module_path_overrides: Vec<(String, String)>,
+    pub rebind_listen_ip: Option<String>,
 }
 
 pub struct CowExtentInput {

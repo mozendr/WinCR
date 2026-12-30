@@ -24,6 +24,12 @@ pub const ENV_TCP_RECONNECT_FILE: &str = "NTCR_TCP_RECONNECT_FILE";
 pub const ENV_TCP_ESCROW_PIPE: &str = "NTCR_TCP_ESCROW_PIPE";
 pub const ENV_GPU_SHARED_EXTENTS_FILE: &str = "NTCR_GPU_SHARED_EXTENTS_FILE";
 pub const ENV_PROBE_DLL: &str = "NTCR_PROBE_DLL";
+pub const ENV_RESTORE_SHM: &str = "NTCR_RESTORE_SHM";
+pub const ENV_RESTORE_SHM_LEN: &str = "NTCR_RESTORE_SHM_LEN";
+pub const ENV_MIGRATION_ACTIVATE_EVENT: &str = "NTCR_MIGRATION_ACTIVATE_EVENT";
+pub const ENV_ALLOW_PORTABLE_CUDA: &str = "NTCR_ALLOW_PORTABLE_CUDA";
+pub const ENV_GPU_SHARED_EXTENTS_INLINE: &str = "NTCR_GPU_SHARED_EXTENTS_INLINE";
+pub const ENV_TCP_RECONNECT_INLINE: &str = "NTCR_TCP_RECONNECT_INLINE";
 
 pub const PROBE_SHM_MAGIC: u64 = 0x4E54_4352_5052_4F42;
 pub const PROBE_HEADER_BYTES: usize = 512;
@@ -243,6 +249,11 @@ pub enum ControlRequest {
         #[serde(default)]
         parent_gpu_hints_file: Option<String>,
     },
+    ExportSealedGpuShm,
+    PrepareMigrationCutoverShm {
+        #[serde(default)]
+        parent_gpu_hints: Vec<ParentGpuExtentHint>,
+    },
     ResumeExecution,
     QueryRuntimeState,
     SetWriteWatchEpoch { epoch: u64 },
@@ -300,6 +311,20 @@ pub struct InprocFidelityReport {
     pub gpu_shared_imported_bytes: u64,
     #[serde(default)]
     pub gpu_shared_imported_extents: usize,
+    #[serde(default)]
+    pub substrate_modules_shifted: usize,
+    #[serde(default)]
+    pub substrate_rip_relocated: usize,
+    #[serde(default)]
+    pub substrate_return_slots_relocated: usize,
+    #[serde(default)]
+    pub gs_canaries_rekeyed: usize,
+    #[serde(default)]
+    pub iat_slots_preserved: usize,
+    #[serde(default)]
+    pub delay_iat_slots_handled: usize,
+    #[serde(default)]
+    pub export_fn_ptrs_relocated: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -356,6 +381,8 @@ pub enum TcpReconnectAction {
         target_port: u16,
         is_ipv6: bool,
         handshake_token: [u8; 16],
+        #[serde(default)]
+        target_ip: Option<String>,
     },
     AdoptEscrowedProtocolInfo {
         proto_info_bytes: Vec<u8>,
@@ -435,6 +462,12 @@ pub struct TcpReconnectDirective {
 pub enum ProxyControlReq {
     Status,
     FreezeAndPrepareHandoff,
+    PrepareMigrationCutover,
+    DrainPrevBackendTx,
+    CommitMigrationCutover {
+        #[serde(default)]
+        new_target: Option<String>,
+    },
     AbortHandoff,
     Shutdown,
 }
@@ -443,6 +476,8 @@ pub enum ProxyControlReq {
 pub struct ProxyHandoffSession {
     pub backend_peer_sockaddr: Vec<u8>,
     pub handoff_port: u16,
+    #[serde(default)]
+    pub handoff_ip: String,
     pub handshake_token: [u8; 16],
     pub buffered_client_bytes: usize,
 }
@@ -541,6 +576,12 @@ pub struct RuntimeStateSnapshot {
     #[serde(default)]
     pub gpu_staged_payload_file: Option<String>,
     #[serde(default)]
+    pub gpu_staged_shm_name: Option<String>,
+    #[serde(default)]
+    pub gpu_staged_shm_meta_len: usize,
+    #[serde(default)]
+    pub gpu_staged_shm_payload_len: usize,
+    #[serde(default)]
     pub gpu_unsupported_reason: Option<String>,
 }
 
@@ -548,6 +589,13 @@ pub struct RuntimeStateSnapshot {
 pub enum ControlResponse {
     Pong { pid: u32 },
     Prepared(RuntimeStateSnapshot),
+    SealedGpuExported {
+        has_cuda: bool,
+        shm_name: Option<String>,
+        meta_len: usize,
+        payload_len: usize,
+        unsupported_reason: Option<String>,
+    },
     Resumed,
     State(RuntimeStateSnapshot),
     EpochSet,

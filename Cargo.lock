@@ -364,6 +364,7 @@ name = "ntcr-sys"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "windows",
  "windows-sys 0.59.0",
 ]

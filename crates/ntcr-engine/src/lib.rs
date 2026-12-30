@@ -1,6 +1,7 @@
 pub mod capture;
 pub mod cuda_broker;
 pub mod handles;
+pub mod migrate;
 pub mod restore;
 pub mod spawn;
 pub mod tcp_escrow;

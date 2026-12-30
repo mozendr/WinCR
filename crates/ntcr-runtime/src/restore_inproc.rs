@@ -9,35 +9,39 @@ use crate::guard_hooks::{reinit_guard_post_restore, WsConnectFn, ORIG_WS_CONNECT
 use crate::install_runtime_core;
 use crate::iocp::{
     clear_tid_remaps, mark_socket_escrow_adopted, rearm_wsa_recv_after_restore, register_tid_remap,
-    rehydrate_iocp_and_sockets, seed_socket_recv_prefetch, store_orig_accept_ex, AcceptExFn,
-    NtAssociateWaitCompletionPacketFn, NtCreateWaitCompletionPacketFn, WsaBuf, WsaIoctlFn,
-    WsaProtocolInfoWRaw, WsaSocketWFn, WsBindFn, WsClosesocketFn, WsGetpeernameFn, WsGetsocknameFn,
-    WsIoctlsocketFn, WsListenFn, WsRecvFn, WsSendFn, WsSetsockoptFn, FN_GETPEERNAME,
-    FN_GETSOCKNAME, FN_WS_SEND, ORIG_ACCEPT_EX, ORIG_NT_ASSOC_WAIT_PACKET,
-    ORIG_NT_CREATE_WAIT_PACKET, ORIG_WSA_IOCTL, ORIG_WSA_SOCKET_W, ORIG_WS_BIND,
-    ORIG_WS_CLOSESOCKET, ORIG_WS_IOCTLSOCKET, ORIG_WS_LISTEN, ORIG_WS_RECV, ORIG_WS_SETSOCKOPT,
+    rehydrate_iocp_and_sockets, seed_socket_recv_prefetch, store_orig_accept_ex,
+    store_orig_connect_ex, AcceptExFn, NtAssociateWaitCompletionPacketFn,
+    NtCreateWaitCompletionPacketFn, WsaBuf, WsaIoctlFn, WsaProtocolInfoWRaw, WsaSocketWFn,
+    WsBindFn, WsClosesocketFn, WsGetpeernameFn, WsGetsocknameFn, WsIoctlsocketFn, WsListenFn,
+    WsRecvFn, WsSendFn, WsSetsockoptFn, FN_GETPEERNAME, FN_GETSOCKNAME, FN_WS_SEND, ORIG_ACCEPT_EX,
+    ORIG_NT_ASSOC_WAIT_PACKET, ORIG_NT_CREATE_WAIT_PACKET, ORIG_WSA_IOCTL, ORIG_WSA_SOCKET_W,
+    ORIG_WS_BIND, ORIG_WS_CLOSESOCKET, ORIG_WS_IOCTLSOCKET, ORIG_WS_LISTEN, ORIG_WS_RECV,
+    ORIG_WS_SETSOCKOPT,
 };
 use crate::ledger::{
     register_restored_sync_objects, register_restored_worker_tid, CreateThreadFn,
     NtWaitForSingleObjectFn, ORIG_CREATE_THREAD, ORIG_NT_WAIT_SINGLE,
 };
 use ntcr_format::{
-    in_any_app_arena, load_and_verify, read_section_bytes, CrtFdRecord, HandleDetail, ModuleTier,
-    ThreadRecord, VerifiedImage, HEAP_ARENA_BASE, RUNTIME_PRIVATE_BASE, RUNTIME_PRIVATE_END,
+    in_any_app_arena, load_and_verify, read_section_bytes, CrtFdRecord, FileHeader, HandleDetail,
+    MigrationInprocShmBundle, ModuleTier, ThreadRecord, VerifiedImage, HEAP_ARENA_BASE,
+    IMAGE_MAGIC, IMAGE_VERSION, RUNTIME_PRIVATE_BASE, RUNTIME_PRIVATE_END,
 };
 use ntcr_ipc::{
     InprocFidelityReport, LedgerIocpAssociation, LedgerIocpPort, LedgerMappedSectionView,
     LedgerNamedPipe, LedgerObjectKind, LedgerPendingAcceptEx, LedgerSyncObject, LedgerWaitPacket,
     LedgerWinsockSocket, TcpReconnectAction, TcpReconnectDirective, ENV_INPROC_FIDELITY_FILE,
-    ENV_RESTORE_IMAGE, ENV_RESTORE_READY_EVENT, ENV_STRICT_FIDELITY, ENV_TCP_RECONNECT_FILE,
+    ENV_MIGRATION_ACTIVATE_EVENT, ENV_RESTORE_IMAGE, ENV_RESTORE_READY_EVENT, ENV_RESTORE_SHM,
+    ENV_RESTORE_SHM_LEN, ENV_STRICT_FIDELITY, ENV_TCP_RECONNECT_FILE, ENV_TCP_RECONNECT_INLINE,
     ENV_TREE_THAW_EVENT,
 };
 use ntcr_sys::{
-    build_xstate_context, inspect_local_pe_security_cookie, inspect_local_pe_tls_index, nt_ok,
-    virtual_alloc_in_range, walk_remote_peb_modules, AlignedContext, FileCompletionInformation,
-    IoStatusBlock, NtSetInformationFile, NtSetIoCompletion,
+    build_xstate_context, inspect_local_pe_reloc_metadata, inspect_local_pe_security_cookie,
+    inspect_local_pe_tls_index, nt_ok, virtual_alloc_in_range, walk_remote_peb_modules,
+    AlignedContext, FileCompletionInformation, IoStatusBlock, NtSetInformationFile,
+    NtSetIoCompletion,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -54,10 +58,10 @@ use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LoadLibraryExW, LoadLibraryW, LOAD_LIBRARY_FLAGS,
 };
 use windows::Win32::System::Memory::{
-    VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT,
-    MEM_FREE, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE,
-    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
-    PAGE_WRITECOPY,
+    MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, VirtualAlloc, VirtualFree, VirtualProtect,
+    VirtualQuery, FILE_MAP_ALL_ACCESS, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_FREE, MEM_PRIVATE,
+    MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
+    PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READWRITE, PAGE_WRITECOPY,
 };
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
@@ -106,6 +110,111 @@ unsafe fn force_close_slot(val: u64) {
 }
 
 const SCRATCH_STACK_BYTES: usize = 2 * 1024 * 1024;
+pub const MIGRATION_SHM_HEADER_BYTES: usize = 65536;
+pub const MIGRATION_SHM_GPU_SPECS_OFFSET: usize = 32768;
+
+#[repr(C)]
+#[derive(Default)]
+struct KnonvolatileContextPointers {
+    floating_context: [*mut [u8; 16]; 16],
+    integer_context: [*mut u64; 16],
+}
+
+#[derive(Clone)]
+struct ShiftedSubstrateMod {
+    old_base: u64,
+    old_end: u64,
+    fresh_base: u64,
+    delta: i64,
+    export_fn_rvas: Vec<u32>,
+}
+
+struct MappedMigrationShm {
+    handle: HANDLE,
+    view: *mut u8,
+}
+
+impl MappedMigrationShm {
+    unsafe fn write_fidelity_report(&self, rep: &InprocFidelityReport) {
+        if self.view.is_null() {
+            return;
+        }
+        if let Ok(bytes) = serde_json::to_vec(rep) {
+            if 8 + bytes.len() <= MIGRATION_SHM_GPU_SPECS_OFFSET {
+                copy_nonoverlapping(bytes.as_ptr(), self.view.add(8), bytes.len());
+                let len_u32 = bytes.len() as u32;
+                let slot = self.view as *const AtomicU32;
+                (*slot).store(len_u32, Ordering::Release);
+            }
+        }
+    }
+
+    unsafe fn read_shared_gpu_specs(&self) -> Option<Vec<u8>> {
+        if self.view.is_null() {
+            return None;
+        }
+        let hdr = self.view.add(MIGRATION_SHM_GPU_SPECS_OFFSET) as *const AtomicU32;
+        let len = (*hdr).load(Ordering::Acquire) as usize;
+        if len == 0
+            || MIGRATION_SHM_GPU_SPECS_OFFSET + 8 + len > MIGRATION_SHM_HEADER_BYTES
+        {
+            return None;
+        }
+        Some(
+            std::slice::from_raw_parts(
+                self.view.add(MIGRATION_SHM_GPU_SPECS_OFFSET + 8),
+                len,
+            )
+            .to_vec(),
+        )
+    }
+
+    unsafe fn close(mut self) {
+        if !self.view.is_null() {
+            let _ = UnmapViewOfFile(windows::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: self.view as *mut c_void,
+            });
+            self.view = null_mut();
+        }
+        if !self.handle.is_invalid() && !self.handle.0.is_null() {
+            let _ = CloseHandle(self.handle);
+            self.handle = HANDLE::default();
+        }
+    }
+}
+
+unsafe fn open_migration_shm_bundle(
+    shm_name: &str,
+    shm_len: usize,
+) -> anyhow::Result<(MappedMigrationShm, MigrationInprocShmBundle)> {
+    if shm_len <= MIGRATION_SHM_HEADER_BYTES {
+        anyhow::bail!("NTCR_RESTORE_SHM_LEN {shm_len} smaller than header");
+    }
+    let wide: Vec<u16> = std::ffi::OsStr::new(shm_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let h_map = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(wide.as_ptr()))
+        .map_err(|e| anyhow::anyhow!("OpenFileMappingW({shm_name}) failed: {e}"))?;
+    let mv = MapViewOfFile(h_map, FILE_MAP_ALL_ACCESS, 0, 0, shm_len);
+    if mv.Value.is_null() {
+        let _ = CloseHandle(h_map);
+        anyhow::bail!("MapViewOfFile({shm_name}) returned null");
+    }
+    let raw_slice = std::slice::from_raw_parts(
+        (mv.Value as *const u8).add(MIGRATION_SHM_HEADER_BYTES),
+        shm_len - MIGRATION_SHM_HEADER_BYTES,
+    );
+    let bundle: MigrationInprocShmBundle = bincode::deserialize(raw_slice)
+        .map_err(|e| anyhow::anyhow!("deserializing MigrationInprocShmBundle: {e}"))?;
+    Ok((
+        MappedMigrationShm {
+            handle: h_map,
+            view: mv.Value as *mut u8,
+        },
+        bundle,
+    ))
+}
 
 static WORKERS_READY: AtomicU32 = AtomicU32::new(0);
 static THAW_GATE: AtomicU32 = AtomicU32::new(0);
@@ -303,16 +412,61 @@ unsafe fn arena_ctrl_magic_present() -> bool {
 unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
     let fresh_substrate_tls_low = read_local_peb_tls_bitmap_low();
 
-    let ckpt_str = std::env::var(ENV_RESTORE_IMAGE)
-        .map_err(|_| anyhow::anyhow!("missing NTCR_RESTORE_IMAGE"))?;
     let ready_event_env = std::env::var(ENV_RESTORE_READY_EVENT).ok();
     let tree_thaw_env = std::env::var(ENV_TREE_THAW_EVENT).ok();
+    let mig_activate_env = std::env::var(ENV_MIGRATION_ACTIVATE_EVENT).ok();
     let tcp_reconnect_env = std::env::var(ENV_TCP_RECONNECT_FILE).ok();
     let strict_fidelity_env = std::env::var(ENV_STRICT_FIDELITY).ok();
     let fidelity_report_file = std::env::var(ENV_INPROC_FIDELITY_FILE).ok();
-    let leaf_path = PathBuf::from(&ckpt_str);
-    let chain = load_image_chain(&leaf_path)?;
-    let (_, leaf_img) = chain.last().unwrap().clone();
+
+    let (
+        mut mig_shm_opt,
+        chain,
+        mut leaf_img,
+        shm_priv_image_blob,
+        shm_gpu_mutable_blob,
+        module_path_overrides,
+        rebind_listen_ip,
+    ) = if let Ok(shm_name) = std::env::var(ENV_RESTORE_SHM) {
+        let shm_len: usize = std::env::var(ENV_RESTORE_SHM_LEN)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| anyhow::anyhow!("missing or invalid NTCR_RESTORE_SHM_LEN"))?;
+        let (mapped, bundle) = open_migration_shm_bundle(&shm_name, shm_len)?;
+        let vimg = VerifiedImage {
+            header: FileHeader {
+                magic: IMAGE_MAGIC,
+                version: IMAGE_VERSION,
+                flags: 0,
+                toc_offset: 0,
+                toc_len: 0,
+                toc_blake3: [0u8; 32],
+                image_id: [0u8; 32],
+            },
+            toc: Vec::new(),
+            metadata: bundle.metadata,
+            file_size: 0,
+        };
+        (
+            Some(mapped),
+            Vec::new(),
+            vimg,
+            Some(bundle.private_image_payload),
+            Some(bundle.gpu_mutable_payload),
+            bundle
+                .module_path_overrides
+                .into_iter()
+                .collect::<HashMap<String, String>>(),
+            bundle.rebind_listen_ip,
+        )
+    } else {
+        let ckpt_str = std::env::var(ENV_RESTORE_IMAGE)
+            .map_err(|_| anyhow::anyhow!("missing NTCR_RESTORE_IMAGE"))?;
+        let leaf_path = PathBuf::from(&ckpt_str);
+        let ch = load_image_chain(&leaf_path)?;
+        let (_, limg) = ch.last().unwrap().clone();
+        (None, ch, limg, None, None, HashMap::new(), None)
+    };
 
     let saved_tls_low = leaf_img.metadata.manifest.tls_bitmap_low;
     let saved_tls_exp = leaf_img.metadata.manifest.tls_expansion_bitmap.clone();
@@ -367,7 +521,87 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
     refresh_virtual_pid_from_env();
     let _guard = ReentrancyGuard::force_enter();
 
-    preload_missing_app_modules(&leaf_img);
+    preload_missing_app_modules(&leaf_img, &module_path_overrides);
+
+    let has_winsock = leaf_img
+        .metadata
+        .handles
+        .iter()
+        .any(|h| matches!(h.detail, HandleDetail::WinsockSocket { .. }));
+    if has_winsock {
+        let mut wsa_data: WSADATA = std::mem::zeroed();
+        let _ = WSAStartup(0x0202, &mut wsa_data);
+        let sock_ptr = ORIG_WSA_SOCKET_W.load(Ordering::Acquire);
+        let close_ptr = ORIG_WS_CLOSESOCKET.load(Ordering::Acquire);
+        let ioctl_ptr = ORIG_WSA_IOCTL.load(Ordering::Acquire);
+        let bind_ptr = ORIG_WS_BIND.load(Ordering::Acquire);
+        let listen_ptr = ORIG_WS_LISTEN.load(Ordering::Acquire);
+        if !sock_ptr.is_null() && !close_ptr.is_null() {
+            let orig_wsa_sock: WsaSocketWFn = std::mem::transmute(sock_ptr);
+            let orig_close: WsClosesocketFn = std::mem::transmute(close_ptr);
+            let warm = orig_wsa_sock(2, 1, 6, null_mut(), 0, 1);
+            if warm != usize::MAX {
+                if !bind_ptr.is_null() && !listen_ptr.is_null() {
+                    let orig_bind: WsBindFn = std::mem::transmute(bind_ptr);
+                    let orig_listen: WsListenFn = std::mem::transmute(listen_ptr);
+                    let lo_ephem: [u8; 16] = [2, 0, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+                    if orig_bind(warm, lo_ephem.as_ptr() as *const SOCKADDR, 16) == 0 {
+                        let _ = orig_listen(warm, 1);
+                    }
+                }
+                if !ioctl_ptr.is_null() {
+                    let orig_ioctl: WsaIoctlFn = std::mem::transmute(ioctl_ptr);
+                    let guid: [u8; 16] = [
+                        0xf1, 0x7d, 0x36, 0xb5, 0xac, 0xcb, 0xcf, 0x11, 0x95, 0xca, 0x00, 0x80,
+                        0x5f, 0x48, 0xa1, 0x92,
+                    ];
+                    let mut real_accept: *mut c_void = null_mut();
+                    let mut bret = 0u32;
+                    if orig_ioctl(
+                        warm,
+                        0xC800_0006,
+                        guid.as_ptr() as *const c_void,
+                        16,
+                        &mut real_accept as *mut _ as *mut c_void,
+                        std::mem::size_of::<*mut c_void>() as u32,
+                        &mut bret,
+                        null_mut(),
+                        null_mut(),
+                    ) == 0
+                        && !real_accept.is_null()
+                    {
+                        store_orig_accept_ex(real_accept);
+                    }
+                    let guid_conn: [u8; 16] = [
+                        0xb9, 0x07, 0xa2, 0x25, 0xf3, 0xdd, 0x60, 0x46, 0x8e, 0xe9, 0x76, 0xe5,
+                        0x8c, 0x74, 0x06, 0x3e,
+                    ];
+                    let mut real_conn: *mut c_void = null_mut();
+                    let mut bret_conn = 0u32;
+                    if orig_ioctl(
+                        warm,
+                        0xC800_0006,
+                        guid_conn.as_ptr() as *const c_void,
+                        16,
+                        &mut real_conn as *mut _ as *mut c_void,
+                        std::mem::size_of::<*mut c_void>() as u32,
+                        &mut bret_conn,
+                        null_mut(),
+                        null_mut(),
+                    ) == 0
+                        && !real_conn.is_null()
+                    {
+                        store_orig_connect_ex(real_conn);
+                    }
+                }
+                let warm2 = orig_wsa_sock(2, 1, 6, null_mut(), 0, 1);
+                if warm2 != usize::MAX {
+                    let _ = orig_close(warm2);
+                }
+                let _ = orig_close(warm);
+            }
+        }
+    }
 
     let mut fresh_modules = walk_remote_peb_modules(GetCurrentProcess()).unwrap_or_default();
     let mut fresh_by_name: HashMap<String, u64> = HashMap::new();
@@ -381,12 +615,47 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         fresh_by_name.insert(base_lower, m.base);
     }
 
+    let mut loaded_any_substrate = false;
+    for saved_mod in &leaf_img.metadata.modules {
+        if saved_mod.tier == ModuleTier::Substrate
+            && !saved_mod.basename_lower.starts_with("nv")
+            && !fresh_by_name.contains_key(&saved_mod.basename_lower)
+        {
+            let wide: Vec<u16> = std::ffi::OsStr::new(&saved_mod.basename_lower)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            if LoadLibraryW(PCWSTR(wide.as_ptr())).is_ok() {
+                loaded_any_substrate = true;
+            }
+        }
+    }
+    if loaded_any_substrate {
+        fresh_modules = walk_remote_peb_modules(GetCurrentProcess()).unwrap_or_default();
+        fresh_by_name.clear();
+        for m in &fresh_modules {
+            let base_lower = m
+                .full_path
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&m.full_path)
+                .to_ascii_lowercase();
+            fresh_by_name.insert(base_lower, m.base);
+        }
+    }
+
     for saved_mod in &leaf_img.metadata.modules {
         if saved_mod.tier == ModuleTier::RuntimeOrApp
             && !fresh_by_name.contains_key(&saved_mod.basename_lower)
-            && Path::new(&saved_mod.full_path).exists()
         {
-            let wide: Vec<u16> = std::ffi::OsStr::new(&saved_mod.full_path)
+            let load_target = module_path_overrides
+                .get(&saved_mod.basename_lower)
+                .cloned()
+                .unwrap_or_else(|| saved_mod.full_path.clone());
+            if !Path::new(&load_target).exists() {
+                continue;
+            }
+            let wide: Vec<u16> = std::ffi::OsStr::new(&load_target)
                 .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
@@ -455,16 +724,26 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
     }
 
     let saved_proc_heap = leaf_img.metadata.manifest.saved_process_heap;
-    for (_, img) in &chain {
-        register_known_process_heap(img.metadata.manifest.saved_process_heap);
+    if chain.is_empty() {
+        register_known_process_heap(saved_proc_heap);
+    } else {
+        for (_, img) in &chain {
+            register_known_process_heap(img.metadata.manifest.saved_process_heap);
+        }
     }
     let mut live_cow_map: HashMap<u64, u64> = HashMap::new();
-    for (_, img) in &chain {
-        for &(ubase, _) in &img.metadata.unmapped_extents {
-            live_cow_map.remove(&ubase);
-        }
-        for ext in &img.metadata.cow_extents {
+    if chain.is_empty() {
+        for ext in &leaf_img.metadata.cow_extents {
             live_cow_map.insert(ext.allocation_base, ext.size);
+        }
+    } else {
+        for (_, img) in &chain {
+            for &(ubase, _) in &img.metadata.unmapped_extents {
+                live_cow_map.remove(&ubase);
+            }
+            for ext in &img.metadata.cow_extents {
+                live_cow_map.insert(ext.allocation_base, ext.size);
+            }
         }
     }
     register_restored_cow_extents(live_cow_map.iter().map(|(&b, &sz)| (b, sz)).collect());
@@ -477,19 +756,29 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
             restored_va_ranges.push((ebase, ebase + esz));
         }
     }
-    for (_, img) in &chain {
-        for pa in &img.metadata.private_allocations {
-            if !pa.is_image_data {
-                let rng = (pa.allocation_base, pa.allocation_base + pa.reserve_size);
-                if !all_restored_mem_ranges.contains(&rng) {
-                    all_restored_mem_ranges.push(rng);
-                }
-                if (!runtime_instrumented || pa.allocation_base != saved_proc_heap)
-                    && !restored_va_ranges.contains(&rng)
-                {
-                    restored_va_ranges.push(rng);
+    let record_priv_ranges =
+        |img: &VerifiedImage,
+         all_ranges: &mut Vec<(u64, u64)>,
+         rest_ranges: &mut Vec<(u64, u64)>| {
+            for pa in &img.metadata.private_allocations {
+                if !pa.is_image_data {
+                    let rng = (pa.allocation_base, pa.allocation_base + pa.reserve_size);
+                    if !all_ranges.contains(&rng) {
+                        all_ranges.push(rng);
+                    }
+                    if (!runtime_instrumented || pa.allocation_base != saved_proc_heap)
+                        && !rest_ranges.contains(&rng)
+                    {
+                        rest_ranges.push(rng);
+                    }
                 }
             }
+        };
+    if chain.is_empty() {
+        record_priv_ranges(&leaf_img, &mut all_restored_mem_ranges, &mut restored_va_ranges);
+    } else {
+        for (_, img) in &chain {
+            record_priv_ranges(img, &mut all_restored_mem_ranges, &mut restored_va_ranges);
         }
     }
     for &(fs, fe) in &leaf_img.metadata.frozen_heap_ranges {
@@ -543,38 +832,149 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         }
     }
 
-    let mut prepared_writes: Vec<PreparedImageWrite> = Vec::new();
-    for (idx, (img_path, img)) in chain.iter().enumerate() {
-        let start_idx = prepared_writes.len();
-        if idx + 1 == chain.len() {
-            collect_image_data_writes(img_path, img, &fresh_by_name, &mut prepared_writes)?;
+    let mut shifted_substrates: Vec<ShiftedSubstrateMod> = Vec::new();
+    for saved_mod in &leaf_img.metadata.modules {
+        if saved_mod.tier != ModuleTier::Substrate {
+            continue;
         }
-        collect_incremental_image_writes(img_path, img, &fresh_by_name, &mut prepared_writes)?;
-        let img_rebased = compute_img_rebased_mods(img, &fresh_by_name);
-        if !img_rebased.is_empty() && prepared_writes.len() > start_idx {
-            relocate_prepared_writes(&mut prepared_writes[start_idx..], &img_rebased);
+        let Some(&fresh_base) = fresh_by_name.get(&saved_mod.basename_lower) else {
+            continue;
+        };
+        let sub_delta = fresh_base as i64 - saved_mod.base as i64;
+        if sub_delta == 0 || saved_mod.base == 0 || saved_mod.size == 0 {
+            continue;
+        }
+        let Some(fresh_pe) = inspect_local_pe_reloc_metadata(fresh_base) else {
+            anyhow::bail!(
+                "unable to inspect shifted substrate module {} at 0x{:x}",
+                saved_mod.basename_lower,
+                fresh_base
+            );
+        };
+        if saved_mod.text_blake3 != [0u8; 32]
+            && fresh_pe.text_blake3 != [0u8; 32]
+            && saved_mod.text_blake3 != fresh_pe.text_blake3
+        {
+            anyhow::bail!(
+                "shifted substrate module {} binary text digest mismatch across hosts",
+                saved_mod.basename_lower
+            );
+        }
+        shifted_substrates.push(ShiftedSubstrateMod {
+            old_base: saved_mod.base,
+            old_end: saved_mod.base.saturating_add(saved_mod.size),
+            fresh_base,
+            delta: sub_delta,
+            export_fn_rvas: fresh_pe.export_fn_rvas,
+        });
+    }
+
+    let mut early_reloc_report = InprocFidelityReport {
+        substrate_modules_shifted: shifted_substrates.len(),
+        ..InprocFidelityReport::default()
+    };
+
+    let mut prepared_writes: Vec<PreparedImageWrite> = Vec::new();
+    if let Some(ref priv_blob) = shm_priv_image_blob {
+        collect_image_data_writes_from_blob(
+            priv_blob,
+            &leaf_img,
+            &fresh_by_name,
+            &mut prepared_writes,
+        );
+        let img_rebased = compute_img_rebased_mods(&leaf_img, &fresh_by_name);
+        if !img_rebased.is_empty() && !prepared_writes.is_empty() {
+            relocate_prepared_writes(&mut prepared_writes, &img_rebased);
+        }
+    } else {
+        for (idx, (img_path, img)) in chain.iter().enumerate() {
+            let start_idx = prepared_writes.len();
+            if idx + 1 == chain.len() {
+                collect_image_data_writes(img_path, img, &fresh_by_name, &mut prepared_writes)?;
+            }
+            collect_incremental_image_writes(img_path, img, &fresh_by_name, &mut prepared_writes)?;
+            let img_rebased = compute_img_rebased_mods(img, &fresh_by_name);
+            if !img_rebased.is_empty() && prepared_writes.len() > start_idx {
+                relocate_prepared_writes(&mut prepared_writes[start_idx..], &img_rebased);
+            }
         }
     }
 
+    preserve_and_rebind_pe_import_tables(
+        &leaf_img,
+        &fresh_by_name,
+        &shifted_substrates,
+        &mut prepared_writes,
+        &mut early_reloc_report,
+    );
+
+    let non_stack_mem_ranges: Vec<(u64, u64)> = all_restored_mem_ranges
+        .iter()
+        .copied()
+        .filter(|rng| !stack_ranges.contains(rng))
+        .collect();
+
+    if !shifted_substrates.is_empty() {
+        early_reloc_report.export_fn_ptrs_relocated +=
+            relocate_substrate_exports_in_writes(&mut prepared_writes, &shifted_substrates);
+        early_reloc_report.export_fn_ptrs_relocated +=
+            relocate_substrate_exports_in_ranges(&non_stack_mem_ranges, &shifted_substrates);
+    }
+
+    let mut codec_rebased = rebased_mods.clone();
+    for sub in &shifted_substrates {
+        codec_rebased.push((sub.old_base, sub.old_end, sub.delta));
+    }
+    if !codec_rebased.is_empty() {
+        register_rebased_modules(&codec_rebased);
+    }
     if !rebased_mods.is_empty() {
-        register_rebased_modules(&rebased_mods);
-        relocate_restored_memory_ranges(&all_restored_mem_ranges, &rebased_mods);
-        relocate_restored_memory_ranges(&stack_ranges, &rebased_mods);
+        relocate_restored_memory_ranges(&non_stack_mem_ranges, &rebased_mods);
+    }
+
+    let unwound_stack_slots = unwind_relocate_threads_and_stack_cookies(
+        &mut leaf_img,
+        &fresh_by_name,
+        &app_mod_ranges,
+        &agent_rt_rebase,
+        &shifted_substrates,
+        &mut early_reloc_report,
+    );
+    if !rebased_mods.is_empty() {
+        relocate_restored_memory_ranges_excluding(
+            &stack_ranges,
+            &rebased_mods,
+            &unwound_stack_slots,
+        );
     }
     if !agent_rt_rebase.is_empty() {
-        relocate_restored_memory_ranges(&stack_ranges, &agent_rt_rebase);
+        relocate_restored_memory_ranges_excluding(
+            &stack_ranges,
+            &agent_rt_rebase,
+            &unwound_stack_slots,
+        );
     }
 
     let mut all_frozen_heaps: Vec<u64> = Vec::new();
     let mut all_frozen_ranges: Vec<(u64, u64)> = Vec::new();
-    for (_, img) in &chain {
-        if !img.metadata.manifest.runtime_instrumented
-            && img.metadata.manifest.saved_process_heap != 0
+    if chain.is_empty() {
+        if !leaf_img.metadata.manifest.runtime_instrumented
+            && leaf_img.metadata.manifest.saved_process_heap != 0
         {
-            all_frozen_heaps.push(img.metadata.manifest.saved_process_heap);
+            all_frozen_heaps.push(leaf_img.metadata.manifest.saved_process_heap);
         }
-        all_frozen_heaps.extend_from_slice(&img.metadata.frozen_native_heaps);
-        all_frozen_ranges.extend_from_slice(&img.metadata.frozen_heap_ranges);
+        all_frozen_heaps.extend_from_slice(&leaf_img.metadata.frozen_native_heaps);
+        all_frozen_ranges.extend_from_slice(&leaf_img.metadata.frozen_heap_ranges);
+    } else {
+        for (_, img) in &chain {
+            if !img.metadata.manifest.runtime_instrumented
+                && img.metadata.manifest.saved_process_heap != 0
+            {
+                all_frozen_heaps.push(img.metadata.manifest.saved_process_heap);
+            }
+            all_frozen_heaps.extend_from_slice(&img.metadata.frozen_native_heaps);
+            all_frozen_ranges.extend_from_slice(&img.metadata.frozen_heap_ranges);
+        }
     }
     install_frozen_heap_metadata(&all_frozen_heaps, &all_frozen_ranges);
     install_bootstrap_chunks(&leaf_img.metadata.bootstrap_heap_chunks);
@@ -641,65 +1041,6 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         register_tid_remap(main_virt_tid, main_real_tid);
     }
     crate::iocp::register_virtual_tid(main_real_tid, main_virt_tid);
-
-    let has_winsock = leaf_img
-        .metadata
-        .handles
-        .iter()
-        .any(|h| matches!(h.detail, HandleDetail::WinsockSocket { .. }));
-    if has_winsock {
-        let mut wsa_data: WSADATA = std::mem::zeroed();
-        let _ = WSAStartup(0x0202, &mut wsa_data);
-        let sock_ptr = ORIG_WSA_SOCKET_W.load(Ordering::Acquire);
-        let close_ptr = ORIG_WS_CLOSESOCKET.load(Ordering::Acquire);
-        let ioctl_ptr = ORIG_WSA_IOCTL.load(Ordering::Acquire);
-        let bind_ptr = ORIG_WS_BIND.load(Ordering::Acquire);
-        let listen_ptr = ORIG_WS_LISTEN.load(Ordering::Acquire);
-        if !sock_ptr.is_null() && !close_ptr.is_null() {
-            let orig_wsa_sock: WsaSocketWFn = std::mem::transmute(sock_ptr);
-            let orig_close: WsClosesocketFn = std::mem::transmute(close_ptr);
-            let warm = orig_wsa_sock(2, 1, 6, null_mut(), 0, 1);
-            if warm != usize::MAX {
-                if !bind_ptr.is_null() && !listen_ptr.is_null() {
-                    let orig_bind: WsBindFn = std::mem::transmute(bind_ptr);
-                    let orig_listen: WsListenFn = std::mem::transmute(listen_ptr);
-                    let lo_ephem: [u8; 16] = [2, 0, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
-                    if orig_bind(warm, lo_ephem.as_ptr() as *const SOCKADDR, 16) == 0 {
-                        let _ = orig_listen(warm, 1);
-                    }
-                }
-                if !ioctl_ptr.is_null() {
-                    let orig_ioctl: WsaIoctlFn = std::mem::transmute(ioctl_ptr);
-                    let guid: [u8; 16] = [
-                        0xf1, 0x7d, 0x36, 0xb5, 0xac, 0xcb, 0xcf, 0x11, 0x95, 0xca, 0x00, 0x80,
-                        0x5f, 0x48, 0xa1, 0x92,
-                    ];
-                    let mut real_accept: *mut c_void = null_mut();
-                    let mut bret = 0u32;
-                    if orig_ioctl(
-                        warm,
-                        0xC800_0006,
-                        guid.as_ptr() as *const c_void,
-                        16,
-                        &mut real_accept as *mut _ as *mut c_void,
-                        std::mem::size_of::<*mut c_void>() as u32,
-                        &mut bret,
-                        null_mut(),
-                        null_mut(),
-                    ) == 0
-                        && !real_accept.is_null()
-                    {
-                        store_orig_accept_ex(real_accept);
-                    }
-                }
-                let warm2 = orig_wsa_sock(2, 1, 6, null_mut(), 0, 1);
-                if warm2 != usize::MAX {
-                    let _ = orig_close(warm2);
-                }
-                let _ = orig_close(warm);
-            }
-        }
-    }
 
     let mut max_pinned_slot: u64 = 0;
     for h in &leaf_img.metadata.handles {
@@ -818,20 +1159,29 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         }
     }
 
+    let shm_gpu_specs_raw = mig_shm_opt
+        .as_ref()
+        .and_then(|s| s.read_shared_gpu_specs());
     let (shared_gpu_specs, shared_gpu_reloc_err) =
         match crate::cuda::relocate_shared_gpu_nt_handles_above_watermark(
             max_pinned_slot,
             &mut local_spacers,
+            shm_gpu_specs_raw.as_deref(),
         ) {
             Ok(specs) => (specs, None),
             Err(e) => (Vec::new(), Some(e)),
         };
 
-    let mut tcp_directives: Vec<TcpReconnectDirective> = tcp_reconnect_env
-        .as_ref()
-        .and_then(|p| std::fs::read(p).ok())
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let mut tcp_directives: Vec<TcpReconnectDirective> =
+        if let Ok(inline) = std::env::var(ENV_TCP_RECONNECT_INLINE) {
+            serde_json::from_slice(inline.as_bytes()).unwrap_or_default()
+        } else {
+            tcp_reconnect_env
+                .as_ref()
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default()
+        };
     for dir in &mut tcp_directives {
         if let TcpReconnectAction::AdoptEscrowedProtocolInfo {
             ref mut proto_info_bytes,
@@ -883,7 +1233,7 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         .as_deref()
         .map(|v| v == "1")
         .unwrap_or(false);
-    let mut inproc_report = InprocFidelityReport::default();
+    let mut inproc_report = early_reloc_report;
     if let Some(err) = shared_gpu_reloc_err {
         inproc_report.gpu_restore_error = Some(err);
     }
@@ -959,6 +1309,7 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         &mut socket_spacers,
         strict_fidelity,
         &tcp_directives,
+        rebind_listen_ip.as_deref(),
         &mut inproc_report,
         &mut actual_sockaddrs,
         &mut actual_peernames,
@@ -1013,6 +1364,34 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         None => None,
     };
 
+    let mig_activate_ev_handle = match mig_activate_env.as_ref() {
+        Some(name) => {
+            let wide: Vec<u16> = std::ffi::OsStr::new(name)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let opened = OpenEventW(
+                windows::Win32::System::Threading::SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000),
+                false,
+                PCWSTR(wide.as_ptr()),
+            )
+            .ok();
+            if opened.is_none() {
+                if let Some(ev) = ready_ev_handle {
+                    let _ = CloseHandle(ev);
+                }
+                if let Some(shm) = mig_shm_opt.take() {
+                    shm.close();
+                }
+                let _ =
+                    windows::Win32::System::Threading::TerminateProcess(GetCurrentProcess(), 96);
+                std::process::abort();
+            }
+            opened
+        }
+        None => None,
+    };
+
     for pw in &prepared_writes {
         let mut old_prot = PAGE_PROTECTION_FLAGS(0);
         if VirtualProtect(
@@ -1046,19 +1425,23 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         }
     }
 
-    patch_all_security_cookies(
+    patch_module_data_security_cookies_and_onexit(
         &leaf_img,
         &fresh_by_name,
         &prepared_writes,
-        &rebased_mods,
-        &app_mod_ranges,
+        &codec_rebased,
     );
     if !rebased_mods.is_empty() {
         mirror_map_rebased_modules_if_free(&rebased_mods);
     }
-    for (_, img) in &chain {
-        apply_cow_sub_protections(img, &live_cow_map);
-        apply_explicit_protection_updates(img, &live_cow_map);
+    if chain.is_empty() {
+        apply_cow_sub_protections(&leaf_img, &live_cow_map);
+        apply_explicit_protection_updates(&leaf_img, &live_cow_map);
+    } else {
+        for (_, img) in &chain {
+            apply_cow_sub_protections(img, &live_cow_map);
+            apply_explicit_protection_updates(img, &live_cow_map);
+        }
     }
     finalize_inproc_iocp_and_sockets(
         &leaf_img,
@@ -1068,7 +1451,20 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         &actual_peernames,
     );
     if inproc_report.gpu_restore_error.is_none() {
-        match crate::cuda::rehydrate_cuda_state_inproc(&chain, &shared_gpu_specs) {
+        let gpu_res = if let Some(ref gpu_blob) = shm_gpu_mutable_blob {
+            if let Some(ref gs) = leaf_img.metadata.gpu_state {
+                crate::cuda::rehydrate_cuda_state_inproc_from_memory(
+                    gs,
+                    gpu_blob,
+                    &shared_gpu_specs,
+                )
+            } else {
+                Ok((0, 0))
+            }
+        } else {
+            crate::cuda::rehydrate_cuda_state_inproc(&chain, &shared_gpu_specs)
+        };
+        match gpu_res {
             Ok((imp_extents, imp_bytes)) => {
                 inproc_report.gpu_shared_imported_extents = imp_extents;
                 inproc_report.gpu_shared_imported_bytes = imp_bytes;
@@ -1078,18 +1474,23 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
             }
         }
     }
-    if tree_thaw_ev_handle.is_none() {
+    if tree_thaw_ev_handle.is_none() && mig_activate_ev_handle.is_none() {
         start_control_server();
     }
 
+    if let Some(ref shm) = mig_shm_opt {
+        shm.write_fidelity_report(&inproc_report);
+    }
     if let Some(ref fpath) = fidelity_report_file {
         if let Ok(bytes) = serde_json::to_vec(&inproc_report) {
             let _ = std::fs::write(fpath, bytes);
         }
     }
+    let ephem_disallowed =
+        !inproc_report.socket_ephemeral_fallbacks.is_empty() && rebind_listen_ip.is_none();
     let has_inproc_failures = !inproc_report.worker_handles_failed.is_empty()
         || !inproc_report.sockets_failed.is_empty()
-        || !inproc_report.socket_ephemeral_fallbacks.is_empty()
+        || ephem_disallowed
         || !inproc_report.wait_packets_failed.is_empty()
         || !inproc_report.iocp_associations_failed.is_empty()
         || inproc_report.iocp_packets_failed > 0
@@ -1100,6 +1501,12 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         }
         if let Some(tev) = tree_thaw_ev_handle {
             let _ = CloseHandle(tev);
+        }
+        if let Some(mev) = mig_activate_ev_handle {
+            let _ = CloseHandle(mev);
+        }
+        if let Some(shm) = mig_shm_opt.take() {
+            shm.close();
         }
         let _ = windows::Win32::System::Threading::TerminateProcess(GetCurrentProcess(), 98);
         std::process::abort();
@@ -1120,16 +1527,54 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
             let wst = orig_wait(tev.0, 0, &mut rel_15s);
             let _ = CloseHandle(tev);
             if wst != 0 {
+                if let Some(shm) = mig_shm_opt.take() {
+                    shm.close();
+                }
                 let _ =
                     windows::Win32::System::Threading::TerminateProcess(GetCurrentProcess(), 96);
                 std::process::abort();
             }
         } else {
             let _ = CloseHandle(tev);
+            if let Some(shm) = mig_shm_opt.take() {
+                shm.close();
+            }
+            let _ = windows::Win32::System::Threading::TerminateProcess(GetCurrentProcess(), 96);
+            std::process::abort();
+        }
+        if mig_activate_ev_handle.is_none() {
+            start_control_server();
+        }
+    }
+
+    if let Some(mev) = mig_activate_ev_handle {
+        let wait_ptr = ORIG_NT_WAIT_SINGLE.load(Ordering::Acquire);
+        if !wait_ptr.is_null() {
+            let orig_wait: NtWaitForSingleObjectFn = std::mem::transmute(wait_ptr);
+            let mut rel_30s: i64 = -300_000_000;
+            let wst = orig_wait(mev.0, 0, &mut rel_30s);
+            let _ = CloseHandle(mev);
+            if wst != 0 {
+                if let Some(shm) = mig_shm_opt.take() {
+                    shm.close();
+                }
+                let _ =
+                    windows::Win32::System::Threading::TerminateProcess(GetCurrentProcess(), 96);
+                std::process::abort();
+            }
+        } else {
+            let _ = CloseHandle(mev);
+            if let Some(shm) = mig_shm_opt.take() {
+                shm.close();
+            }
             let _ = windows::Win32::System::Threading::TerminateProcess(GetCurrentProcess(), 96);
             std::process::abort();
         }
         start_control_server();
+    }
+
+    if let Some(shm) = mig_shm_opt.take() {
+        shm.close();
     }
 
     drop(_guard);
@@ -1772,7 +2217,10 @@ unsafe fn release_module_placeholder_if_reserved(base: u64) {
     }
 }
 
-unsafe fn preload_missing_app_modules(img: &VerifiedImage) {
+unsafe fn preload_missing_app_modules(
+    img: &VerifiedImage,
+    module_path_overrides: &HashMap<String, String>,
+) {
     struct PendingAppModule {
         base: u64,
         basename_lower: String,
@@ -1793,12 +2241,16 @@ unsafe fn preload_missing_app_modules(img: &VerifiedImage) {
                 .unwrap_or(&e.full_path)
                 .eq_ignore_ascii_case(&m.basename_lower)
         });
-        if !present && Path::new(&m.full_path).exists() {
-            let wide: Vec<u16> = std::ffi::OsStr::new(&m.full_path)
+        let eff_path = module_path_overrides
+            .get(&m.basename_lower)
+            .cloned()
+            .unwrap_or_else(|| m.full_path.clone());
+        if !present && Path::new(&eff_path).exists() {
+            let wide: Vec<u16> = std::ffi::OsStr::new(&eff_path)
                 .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
-            let direct_imports = read_pe_direct_imports_local(&m.full_path);
+            let direct_imports = read_pe_direct_imports_local(&eff_path);
             to_load.push(PendingAppModule {
                 base: m.base,
                 basename_lower: m.basename_lower.clone(),
@@ -1892,6 +2344,485 @@ unsafe fn preload_missing_app_modules(img: &VerifiedImage) {
     }
 }
 
+fn collect_image_data_writes_from_blob(
+    blob: &[u8],
+    img: &VerifiedImage,
+    fresh_by_name: &HashMap<String, u64>,
+    out: &mut Vec<PreparedImageWrite>,
+) {
+    if blob.is_empty() {
+        return;
+    }
+    for alloc in &img.metadata.private_allocations {
+        if !alloc.is_image_data {
+            continue;
+        }
+        let Some(saved_mod_base) = alloc.module_base else {
+            continue;
+        };
+        let Some(saved_mod) = img
+            .metadata
+            .modules
+            .iter()
+            .find(|m| m.base == saved_mod_base)
+        else {
+            continue;
+        };
+        if saved_mod.tier != ModuleTier::MainExe && saved_mod.tier != ModuleTier::RuntimeOrApp {
+            continue;
+        }
+        let Some(&fresh_base) = fresh_by_name.get(&saved_mod.basename_lower) else {
+            continue;
+        };
+        let delta = fresh_base as i64 - saved_mod.base as i64;
+        for span in &alloc.committed_spans {
+            let dst_addr = (span.base as i64 + delta) as usize;
+            let src_start = span.payload_offset as usize;
+            let src_end = src_start + span.size as usize;
+            if src_end > blob.len() {
+                continue;
+            }
+            out.push(PreparedImageWrite {
+                dst_addr,
+                bytes: blob[src_start..src_end].to_vec(),
+                protect: span.protect,
+            });
+        }
+    }
+}
+
+#[inline]
+fn remap_shifted_substrate_export(val: u64, shifted: &[ShiftedSubstrateMod]) -> Option<u64> {
+    for sub in shifted {
+        if val >= sub.old_base && val < sub.old_end {
+            let rva = (val - sub.old_base) as u32;
+            if sub.export_fn_rvas.binary_search(&rva).is_ok() {
+                return Some((val as i64 + sub.delta) as u64);
+            }
+        }
+    }
+    None
+}
+
+unsafe fn preserve_and_rebind_pe_import_tables(
+    img: &VerifiedImage,
+    fresh_by_name: &HashMap<String, u64>,
+    shifted_substrates: &[ShiftedSubstrateMod],
+    writes: &mut [PreparedImageWrite],
+    report: &mut InprocFidelityReport,
+) {
+    if writes.is_empty() {
+        return;
+    }
+    for m in &img.metadata.modules {
+        if m.tier != ModuleTier::MainExe && m.tier != ModuleTier::RuntimeOrApp {
+            continue;
+        }
+        let Some(&fresh_base) = fresh_by_name.get(&m.basename_lower) else {
+            continue;
+        };
+        let Some(pe) = inspect_local_pe_reloc_metadata(fresh_base) else {
+            continue;
+        };
+        if pe.primary_iat_rva != 0 && pe.primary_iat_size >= 8 {
+            let iat_s = (fresh_base as usize).saturating_add(pe.primary_iat_rva as usize);
+            let iat_e = iat_s.saturating_add(pe.primary_iat_size as usize);
+            for pw in writes.iter_mut() {
+                let pw_s = pw.dst_addr;
+                let pw_e = pw_s.saturating_add(pw.bytes.len());
+                let ov_s = pw_s.max(iat_s);
+                let ov_e = pw_e.min(iat_e);
+                if ov_e > ov_s {
+                    let len = ov_e - ov_s;
+                    let rel = ov_s - pw_s;
+                    copy_nonoverlapping(ov_s as *const u8, pw.bytes[rel..rel + len].as_mut_ptr(), len);
+                    report.iat_slots_preserved += len / 8;
+                }
+            }
+        }
+        for dl in &pe.delay_imports {
+            if dl.phmod_rva != 0 {
+                let phmod_va = (fresh_base as usize).saturating_add(dl.phmod_rva as usize);
+                for pw in writes.iter_mut() {
+                    if phmod_va >= pw.dst_addr && phmod_va + 8 <= pw.dst_addr + pw.bytes.len() {
+                        let rel = phmod_va - pw.dst_addr;
+                        let saved_h = u64::from_le_bytes(pw.bytes[rel..rel + 8].try_into().unwrap());
+                        if let Some(sub) = shifted_substrates.iter().find(|s| s.old_base == saved_h)
+                        {
+                            pw.bytes[rel..rel + 8].copy_from_slice(&sub.fresh_base.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            let diat_base = (fresh_base as usize).saturating_add(dl.iat_rva as usize);
+            let fresh_mod_end = fresh_base.saturating_add(pe.size_of_image);
+            for si in 0..dl.slot_count {
+                let slot_va = diat_base + si * 8;
+                for pw in writes.iter_mut() {
+                    if slot_va >= pw.dst_addr && slot_va + 8 <= pw.dst_addr + pw.bytes.len() {
+                        let rel = slot_va - pw.dst_addr;
+                        let saved_fn =
+                            u64::from_le_bytes(pw.bytes[rel..rel + 8].try_into().unwrap());
+                        if let Some(sub) = shifted_substrates
+                            .iter()
+                            .find(|s| saved_fn >= s.old_base && saved_fn < s.old_end)
+                        {
+                            let relocated = (saved_fn as i64 + sub.delta) as u64;
+                            pw.bytes[rel..rel + 8].copy_from_slice(&relocated.to_le_bytes());
+                            report.delay_iat_slots_handled += 1;
+                        } else if saved_fn >= fresh_base && saved_fn < fresh_mod_end {
+                            let fresh_thunk = *(slot_va as *const u64);
+                            pw.bytes[rel..rel + 8].copy_from_slice(&fresh_thunk.to_le_bytes());
+                            report.delay_iat_slots_handled += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn relocate_substrate_exports_in_writes(
+    writes: &mut [PreparedImageWrite],
+    shifted: &[ShiftedSubstrateMod],
+) -> usize {
+    let mut hits = 0usize;
+    for pw in writes {
+        for chunk in pw.bytes.chunks_exact_mut(8) {
+            let v = u64::from_le_bytes(chunk.try_into().unwrap());
+            if let Some(nv) = remap_shifted_substrate_export(v, shifted) {
+                chunk.copy_from_slice(&nv.to_le_bytes());
+                hits += 1;
+            }
+        }
+    }
+    hits
+}
+
+unsafe fn relocate_substrate_exports_in_ranges(
+    ranges: &[(u64, u64)],
+    shifted: &[ShiftedSubstrateMod],
+) -> usize {
+    if shifted.is_empty() {
+        return 0;
+    }
+    let mut min_s = u64::MAX;
+    let mut max_e = 0u64;
+    for sub in shifted {
+        min_s = min_s.min(sub.old_base);
+        max_e = max_e.max(sub.old_end);
+    }
+    if min_s >= max_e {
+        return 0;
+    }
+    let mut hits = 0usize;
+    for &(start, end) in ranges {
+        let mut cur = start;
+        while cur < end {
+            let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            let got = VirtualQuery(
+                Some(cur as usize as *const c_void),
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            );
+            if got == 0 {
+                break;
+            }
+            let rbase = mbi.BaseAddress as u64;
+            let rend = rbase.saturating_add(mbi.RegionSize as u64);
+            if mbi.State == MEM_COMMIT && (mbi.Protect.0 & (PAGE_GUARD.0 | PAGE_NOACCESS.0)) == 0 {
+                let scan_s = (cur.max(rbase) + 7) & !7;
+                let scan_e = end.min(rend) & !7;
+                if scan_e > scan_s {
+                    let mut p = scan_s;
+                    while p < scan_e {
+                        let page_end = ((p & !0xFFF) + 0x1000).min(scan_e);
+                        let mut page_has_hit = false;
+                        let mut probe = p;
+                        while probe < page_end {
+                            let v = *(probe as *const u64);
+                            if v >= min_s
+                                && v < max_e
+                                && remap_shifted_substrate_export(v, shifted).is_some()
+                            {
+                                page_has_hit = true;
+                                break;
+                            }
+                            probe += 8;
+                        }
+                        if page_has_hit {
+                            let page_base = (p & !0xFFF) as usize;
+                            let mut old_prot = PAGE_PROTECTION_FLAGS(0);
+                            if VirtualProtect(
+                                page_base as *const c_void,
+                                0x1000,
+                                PAGE_READWRITE,
+                                &mut old_prot,
+                            )
+                            .is_ok()
+                            {
+                                let mut w = p;
+                                while w < page_end {
+                                    let v = *(w as *const u64);
+                                    if v >= min_s && v < max_e {
+                                        if let Some(nv) = remap_shifted_substrate_export(v, shifted)
+                                        {
+                                            *(w as *mut u64) = nv;
+                                            hits += 1;
+                                        }
+                                    }
+                                    w += 8;
+                                }
+                                let restore_prot = if old_prot == PAGE_READWRITE {
+                                    PAGE_WRITECOPY
+                                } else {
+                                    old_prot
+                                };
+                                let _ = VirtualProtect(
+                                    page_base as *const c_void,
+                                    0x1000,
+                                    restore_prot,
+                                    &mut old_prot,
+                                );
+                            }
+                        }
+                        p = page_end;
+                    }
+                }
+            }
+            if rend <= cur {
+                break;
+            }
+            cur = rend;
+        }
+    }
+    hits
+}
+
+unsafe fn write_stack_u64_safe(slot_addr: u64, new_val: u64) {
+    let page_base = (slot_addr & !0xFFF) as usize;
+    let mut old_prot = PAGE_PROTECTION_FLAGS(0);
+    if VirtualProtect(
+        page_base as *const c_void,
+        0x1000,
+        PAGE_READWRITE,
+        &mut old_prot,
+    )
+    .is_ok()
+    {
+        *(slot_addr as *mut u64) = new_val;
+        let _ = VirtualProtect(page_base as *const c_void, 0x1000, old_prot, &mut old_prot);
+    } else {
+        *(slot_addr as *mut u64) = new_val;
+    }
+}
+
+unsafe fn unwind_relocate_threads_and_stack_cookies(
+    img: &mut VerifiedImage,
+    fresh_by_name: &HashMap<String, u64>,
+    app_mod_ranges: &[(u64, u64, i64)],
+    agent_rt_rebase: &[(u64, u64, i64)],
+    shifted_substrates: &[ShiftedSubstrateMod],
+    report: &mut InprocFidelityReport,
+) -> HashSet<u64> {
+    let mut patched_slots: HashSet<u64> = HashSet::new();
+    let mut substrate_cookie_deltas: HashMap<u64, (u64, u64)> = HashMap::new();
+    for m in &img.metadata.modules {
+        if m.tier != ModuleTier::Substrate && m.tier != ModuleTier::AgentRuntime {
+            continue;
+        }
+        let Some(saved_cookie) = m.security_cookie_value else {
+            continue;
+        };
+        let Some(&fresh_base) = fresh_by_name.get(&m.basename_lower) else {
+            continue;
+        };
+        let Some(cookie_ptr) = inspect_local_pe_security_cookie(fresh_base) else {
+            continue;
+        };
+        let fresh_cookie = *cookie_ptr;
+        if saved_cookie != 0 && fresh_cookie != 0 && saved_cookie != fresh_cookie {
+            substrate_cookie_deltas.insert(fresh_base, (saved_cookie, saved_cookie ^ fresh_cookie));
+        }
+    }
+
+    let mut all_code_relocs: Vec<(u64, u64, i64, bool)> = Vec::new();
+    for &(s, e, d) in app_mod_ranges {
+        if d != 0 {
+            all_code_relocs.push((s, e, d, false));
+        }
+    }
+    for &(s, e, d) in agent_rt_rebase {
+        if d != 0 {
+            all_code_relocs.push((s, e, d, false));
+        }
+    }
+    for sub in shifted_substrates {
+        if sub.delta != 0 {
+            all_code_relocs.push((sub.old_base, sub.old_end, sub.delta, true));
+        }
+    }
+
+    if all_code_relocs.is_empty() && substrate_cookie_deltas.is_empty() {
+        return patched_slots;
+    }
+
+    let remap_code_va = |va: u64| -> Option<(u64, bool)> {
+        for &(s, e, delta, is_sub) in &all_code_relocs {
+            if va >= s.saturating_add(0x1000) && va < e {
+                return Some(((va as i64 + delta) as u64, is_sub));
+            }
+        }
+        None
+    };
+
+    for tr in &mut img.metadata.threads {
+        let Ok(mut ctx) = AlignedContext::from_bytes(&tr.context_bytes) else {
+            continue;
+        };
+        if let Some((new_rip, is_sub)) = remap_code_va(ctx.0.Rip) {
+            ctx.0.Rip = new_rip;
+            if is_sub {
+                report.substrate_rip_relocated += 1;
+            }
+        }
+        relocate_context_for_rebased_modules(&mut ctx.0, app_mod_ranges);
+        if !shifted_substrates.is_empty() {
+            let fix_sub = |reg: &mut u64, rep: &mut InprocFidelityReport| {
+                if let Some(nv) = remap_shifted_substrate_export(*reg, shifted_substrates) {
+                    *reg = nv;
+                    rep.export_fn_ptrs_relocated += 1;
+                }
+            };
+            fix_sub(&mut ctx.0.Rax, report);
+            fix_sub(&mut ctx.0.Rcx, report);
+            fix_sub(&mut ctx.0.Rdx, report);
+            fix_sub(&mut ctx.0.Rbx, report);
+            fix_sub(&mut ctx.0.Rbp, report);
+            fix_sub(&mut ctx.0.Rsi, report);
+            fix_sub(&mut ctx.0.Rdi, report);
+            fix_sub(&mut ctx.0.R8, report);
+            fix_sub(&mut ctx.0.R9, report);
+            fix_sub(&mut ctx.0.R10, report);
+            fix_sub(&mut ctx.0.R11, report);
+            fix_sub(&mut ctx.0.R12, report);
+            fix_sub(&mut ctx.0.R13, report);
+            fix_sub(&mut ctx.0.R14, report);
+            fix_sub(&mut ctx.0.R15, report);
+        }
+        tr.context_bytes = ctx.to_bytes();
+
+        let rsp0 = ctx.0.Rsp;
+        if tr.stack_base <= rsp0 || (tr.stack_base - rsp0) > 4 * 1024 * 1024 {
+            continue;
+        }
+        let low = rsp0 & !7;
+        let high = tr.stack_base;
+        let mut uctx = ctx.0;
+
+        for _ in 0..256 {
+            let pc = uctx.Rip;
+            let cur_rsp = uctx.Rsp;
+            if pc < 0x10000 || cur_rsp < low || cur_rsp + 8 > high || (cur_rsp & 7) != 0 {
+                break;
+            }
+            let mut img_base = 0u64;
+            let fn_entry = RtlLookupFunctionEntry(pc, &mut img_base, null_mut());
+            if fn_entry.is_null() {
+                let raw_ret = *(cur_rsp as *const u64);
+                if let Some((new_ret, is_sub)) = remap_code_va(raw_ret) {
+                    write_stack_u64_safe(cur_rsp, new_ret);
+                    patched_slots.insert(cur_rsp);
+                    if is_sub {
+                        report.substrate_return_slots_relocated += 1;
+                    }
+                    uctx.Rip = new_ret;
+                } else {
+                    uctx.Rip = raw_ret;
+                }
+                uctx.Rsp = cur_rsp + 8;
+                continue;
+            }
+            let mut handler_data: *mut c_void = null_mut();
+            let mut establisher: u64 = 0;
+            let mut nv_ptrs = KnonvolatileContextPointers::default();
+            let _ = RtlVirtualUnwind(
+                0,
+                img_base,
+                pc,
+                fn_entry,
+                &mut uctx,
+                &mut handler_data,
+                &mut establisher,
+                &mut nv_ptrs as *mut KnonvolatileContextPointers as *mut c_void,
+            );
+            let next_rsp = uctx.Rsp;
+            if next_rsp <= cur_rsp || next_rsp > high {
+                break;
+            }
+            if let Some(&(old_cookie, xor_delta)) = substrate_cookie_deltas.get(&img_base) {
+                let frame_qcount = ((next_rsp - cur_rsp) / 8) as usize;
+                let frame_qptr = cur_rsp as *const u64;
+                let upper_ref = next_rsp.saturating_add(0x100).min(high);
+                for i in 0..frame_qcount {
+                    let slot_va = cur_rsp + (i as u64) * 8;
+                    let q = *frame_qptr.add(i);
+                    let implied = q ^ old_cookie;
+                    if implied >= cur_rsp && implied <= upper_ref && (implied & 7) == 0 {
+                        write_stack_u64_safe(slot_va, q ^ xor_delta);
+                        patched_slots.insert(slot_va);
+                        report.gs_canaries_rekeyed += 1;
+                    }
+                }
+            }
+            for slot_ptr in nv_ptrs.integer_context {
+                if slot_ptr.is_null() {
+                    continue;
+                }
+                let slot_va = slot_ptr as u64;
+                if slot_va < low || slot_va + 8 > high {
+                    continue;
+                }
+                let cur_val = *slot_ptr;
+                if let Some(nv) = remap_rebased_qword(cur_val, app_mod_ranges) {
+                    write_stack_u64_safe(slot_va, nv);
+                    patched_slots.insert(slot_va);
+                } else if let Some(nv) = remap_shifted_substrate_export(cur_val, shifted_substrates)
+                {
+                    write_stack_u64_safe(slot_va, nv);
+                    patched_slots.insert(slot_va);
+                    report.export_fn_ptrs_relocated += 1;
+                }
+            }
+            let raw_caller = uctx.Rip;
+            if let Some((new_caller, is_sub)) = remap_code_va(raw_caller) {
+                let mut patched_ret = false;
+                if next_rsp >= low + 8 {
+                    let ret_slot = next_rsp - 8;
+                    if *(ret_slot as *const u64) == raw_caller {
+                        write_stack_u64_safe(ret_slot, new_caller);
+                        patched_slots.insert(ret_slot);
+                        patched_ret = true;
+                    }
+                }
+                if !patched_ret && next_rsp >= low + 40 {
+                    let mach_slot = next_rsp - 40;
+                    if *(mach_slot as *const u64) == raw_caller {
+                        write_stack_u64_safe(mach_slot, new_caller);
+                        patched_slots.insert(mach_slot);
+                        patched_ret = true;
+                    }
+                }
+                if patched_ret && is_sub {
+                    report.substrate_return_slots_relocated += 1;
+                }
+                uctx.Rip = new_caller;
+            }
+        }
+    }
+    patched_slots
+}
+
 #[inline]
 fn remap_rebased_qword(val: u64, rebased_mods: &[(u64, u64, i64)]) -> Option<u64> {
     for &(s, e, delta) in rebased_mods {
@@ -1919,6 +2850,15 @@ fn relocate_prepared_writes(
 unsafe fn relocate_restored_memory_ranges(
     ranges: &[(u64, u64)],
     rebased_mods: &[(u64, u64, i64)],
+) {
+    let empty: HashSet<u64> = HashSet::new();
+    relocate_restored_memory_ranges_excluding(ranges, rebased_mods, &empty);
+}
+
+unsafe fn relocate_restored_memory_ranges_excluding(
+    ranges: &[(u64, u64)],
+    rebased_mods: &[(u64, u64, i64)],
+    excluded_slots: &HashSet<u64>,
 ) {
     if rebased_mods.is_empty() {
         return;
@@ -1960,10 +2900,15 @@ unsafe fn relocate_restored_memory_ranges(
                         let mut page_has_hit = false;
                         let mut probe = p;
                         while probe < page_end {
-                            let v = *(probe as *const u64);
-                            if v >= min_s && v < max_e && remap_rebased_qword(v, rebased_mods).is_some() {
-                                page_has_hit = true;
-                                break;
+                            if !excluded_slots.contains(&probe) {
+                                let v = *(probe as *const u64);
+                                if v >= min_s
+                                    && v < max_e
+                                    && remap_rebased_qword(v, rebased_mods).is_some()
+                                {
+                                    page_has_hit = true;
+                                    break;
+                                }
                             }
                             probe += 8;
                         }
@@ -1980,10 +2925,12 @@ unsafe fn relocate_restored_memory_ranges(
                             {
                                 let mut w = p;
                                 while w < page_end {
-                                    let v = *(w as *const u64);
-                                    if v >= min_s && v < max_e {
-                                        if let Some(nv) = remap_rebased_qword(v, rebased_mods) {
-                                            *(w as *mut u64) = nv;
+                                    if !excluded_slots.contains(&w) {
+                                        let v = *(w as *const u64);
+                                        if v >= min_s && v < max_e {
+                                            if let Some(nv) = remap_rebased_qword(v, rebased_mods) {
+                                                *(w as *mut u64) = nv;
+                                            }
                                         }
                                     }
                                     w += 8;
@@ -2330,79 +3277,11 @@ unsafe fn rekey_app_onexit_tables(
     }
 }
 
-unsafe fn rekey_stack_gs_canaries_exact(
-    threads: &[ThreadRecord],
-    substrate_deltas: &HashMap<u64, (u64, u64)>,
-    app_mod_ranges: &[(u64, u64, i64)],
-) {
-    if substrate_deltas.is_empty() {
-        return;
-    }
-    for tr in threads {
-        let Ok(ctx) = AlignedContext::from_bytes(&tr.context_bytes) else {
-            continue;
-        };
-        let rsp0 = ctx.0.Rsp;
-        if tr.stack_base <= rsp0 || (tr.stack_base - rsp0) > 4 * 1024 * 1024 {
-            continue;
-        }
-        let low = rsp0 & !7;
-        let high = tr.stack_base;
-        let mut uctx = ctx.0;
-        relocate_context_for_rebased_modules(&mut uctx, app_mod_ranges);
-
-        for _ in 0..128 {
-            let pc = uctx.Rip;
-            let cur_rsp = uctx.Rsp;
-            if pc < 0x10000 || cur_rsp < low || cur_rsp + 8 > high || (cur_rsp & 7) != 0 {
-                break;
-            }
-            let mut img_base = 0u64;
-            let fn_entry = RtlLookupFunctionEntry(pc, &mut img_base, null_mut());
-            if fn_entry.is_null() {
-                uctx.Rip = *(cur_rsp as *const u64);
-                uctx.Rsp = cur_rsp + 8;
-                continue;
-            }
-            let mut handler_data: *mut c_void = null_mut();
-            let mut establisher: u64 = 0;
-            let _ = RtlVirtualUnwind(
-                0,
-                img_base,
-                pc,
-                fn_entry,
-                &mut uctx,
-                &mut handler_data,
-                &mut establisher,
-                null_mut(),
-            );
-            let next_rsp = uctx.Rsp;
-            if next_rsp <= cur_rsp || next_rsp > high {
-                break;
-            }
-            if let Some(&(old_cookie, delta)) = substrate_deltas.get(&img_base) {
-                let frame_qcount = ((next_rsp - cur_rsp) / 8) as usize;
-                let frame_qptr = cur_rsp as *mut u64;
-                let upper_ref = next_rsp.saturating_add(0x100).min(high);
-                for i in 0..frame_qcount {
-                    let slot = frame_qptr.add(i);
-                    let q = *slot;
-                    let implied = q ^ old_cookie;
-                    if implied >= cur_rsp && implied <= upper_ref && (implied & 7) == 0 {
-                        *slot = q ^ delta;
-                    }
-                }
-            }
-        }
-    }
-}
-
-unsafe fn patch_all_security_cookies(
+unsafe fn patch_module_data_security_cookies_and_onexit(
     img: &VerifiedImage,
     fresh_by_name: &HashMap<String, u64>,
     prepared_writes: &[PreparedImageWrite],
     rebased_mods: &[(u64, u64, i64)],
-    app_mod_ranges: &[(u64, u64, i64)],
 ) {
     if let Some(ucrt_mod) = img
         .metadata
@@ -2426,9 +3305,10 @@ unsafe fn patch_all_security_cookies(
         }
     }
 
-    let mut substrate_deltas: HashMap<u64, (u64, u64)> = HashMap::new();
-
     for m in &img.metadata.modules {
+        if m.tier == ModuleTier::Substrate || m.tier == ModuleTier::AgentRuntime {
+            continue;
+        }
         let Some(saved_cookie) = m.security_cookie_value else {
             continue;
         };
@@ -2440,13 +3320,6 @@ unsafe fn patch_all_security_cookies(
         };
         let old_cookie = *cookie_ptr;
 
-        if m.tier == ModuleTier::Substrate || m.tier == ModuleTier::AgentRuntime {
-            if saved_cookie != 0 && old_cookie != 0 && saved_cookie != old_cookie {
-                substrate_deltas.insert(fresh_base, (saved_cookie, saved_cookie ^ old_cookie));
-            }
-            continue;
-        }
-
         let mut old = PAGE_PROTECTION_FLAGS(0);
         if VirtualProtect(cookie_ptr as *const c_void, 16, PAGE_READWRITE, &mut old).is_ok() {
             let had_comp = *(cookie_ptr.add(1)) == !old_cookie;
@@ -2457,8 +3330,6 @@ unsafe fn patch_all_security_cookies(
             let _ = VirtualProtect(cookie_ptr as *const c_void, 16, old, &mut old);
         }
     }
-
-    rekey_stack_gs_canaries_exact(&img.metadata.threads, &substrate_deltas, app_mod_ranges);
 }
 
 unsafe fn apply_cow_sub_protections(img: &VerifiedImage, live_cow_map: &HashMap<u64, u64>) {
@@ -2540,6 +3411,7 @@ struct ConnectPeerTask {
     target_val: u64,
     created_sock: usize,
     target_port: u16,
+    target_ip: Option<String>,
     handshake_token: [u8; 16],
     is_ipv6: bool,
     ok: bool,
@@ -2567,9 +3439,44 @@ fn build_loopback_sockaddr(port: u16, is_ipv6: bool) -> ([u8; 28], i32) {
     }
 }
 
+fn build_target_sockaddr(
+    target_ip: Option<&str>,
+    port: u16,
+    is_ipv6: bool,
+) -> ([u8; 28], i32) {
+    if let Some(raw_ip) = target_ip {
+        let trimmed = raw_ip.trim();
+        if !trimmed.is_empty() {
+            if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+                let mut buf = [0u8; 28];
+                return match ip {
+                    std::net::IpAddr::V4(v4) => {
+                        buf[0] = 2;
+                        buf[1] = 0;
+                        buf[2] = (port >> 8) as u8;
+                        buf[3] = (port & 0xFF) as u8;
+                        buf[4..8].copy_from_slice(&v4.octets());
+                        (buf, 16)
+                    }
+                    std::net::IpAddr::V6(v6) => {
+                        buf[0] = 23;
+                        buf[1] = 0;
+                        buf[2] = (port >> 8) as u8;
+                        buf[3] = (port & 0xFF) as u8;
+                        buf[8..24].copy_from_slice(&v6.octets());
+                        (buf, 28)
+                    }
+                };
+            }
+        }
+    }
+    build_loopback_sockaddr(port, is_ipv6)
+}
+
 unsafe fn run_connect_to_peer_blocking(
     created_sock: usize,
     target_port: u16,
+    target_ip: Option<&str>,
     handshake_token: &[u8; 16],
     is_ipv6: bool,
 ) -> bool {
@@ -2580,7 +3487,7 @@ unsafe fn run_connect_to_peer_blocking(
     }
     let orig_connect: WsConnectFn = std::mem::transmute(connect_ptr);
     let orig_send: WsSendFn = std::mem::transmute(send_ptr);
-    let (target_addr, addr_len) = build_loopback_sockaddr(target_port, is_ipv6);
+    let (target_addr, addr_len) = build_target_sockaddr(target_ip, target_port, is_ipv6);
 
     let mut connected = false;
     for _ in 0..400 {
@@ -2615,6 +3522,7 @@ unsafe extern "system" fn connect_peer_thread_proc(raw: *mut c_void) -> u32 {
     task.ok = run_connect_to_peer_blocking(
         task.created_sock,
         task.target_port,
+        task.target_ip.as_deref(),
         &task.handshake_token,
         task.is_ipv6,
     );
@@ -2860,6 +3768,7 @@ unsafe fn reconstruct_pinned_winsock_sockets(
     socket_spacers: &mut Vec<usize>,
     strict_fidelity: bool,
     directives: &[TcpReconnectDirective],
+    rebind_listen_ip: Option<&str>,
     report: &mut InprocFidelityReport,
     actual_sockaddrs: &mut HashMap<u64, Vec<u8>>,
     actual_peernames: &mut HashMap<u64, Vec<u8>>,
@@ -3164,11 +4073,13 @@ unsafe fn reconstruct_pinned_winsock_sockets(
                     target_port,
                     handshake_token,
                     is_ipv6,
+                    target_ip,
                 } => {
                     connect_tasks.push(Box::new(ConnectPeerTask {
                         target_val,
                         created_sock,
                         target_port: *target_port,
+                        target_ip: target_ip.clone(),
                         handshake_token: *handshake_token,
                         is_ipv6: *is_ipv6,
                         ok: false,
@@ -3204,6 +4115,7 @@ unsafe fn reconstruct_pinned_winsock_sockets(
                 task.ok = run_connect_to_peer_blocking(
                     task.created_sock,
                     task.target_port,
+                    task.target_ip.as_deref(),
                     &task.handshake_token,
                     task.is_ipv6,
                 );
@@ -3218,6 +4130,7 @@ unsafe fn reconstruct_pinned_winsock_sockets(
             task.ok = run_connect_to_peer_blocking(
                 task.created_sock,
                 task.target_port,
+                task.target_ip.as_deref(),
                 &task.handshake_token,
                 task.is_ipv6,
             );
@@ -3350,7 +4263,59 @@ unsafe fn reconstruct_pinned_winsock_sockets(
         }
 
         let mut bind_ok = true;
-        if !bound_sockaddr.is_empty() {
+        let mut eff_bound = bound_sockaddr.clone();
+        let mut explicit_ephem_rebind = false;
+        if listening_backlog.is_some() && !eff_bound.is_empty() {
+            if let Some(raw_spec) = rebind_listen_ip {
+                let spec = raw_spec.trim();
+                if !spec.is_empty() {
+                    if let Ok(sa) = spec.parse::<std::net::SocketAddr>() {
+                        if sa.port() == 0 {
+                            explicit_ephem_rebind = true;
+                        }
+                        match sa {
+                            std::net::SocketAddr::V4(v4) => {
+                                let mut out = vec![0u8; 16];
+                                out[0] = 2;
+                                out[2..4].copy_from_slice(&v4.port().to_be_bytes());
+                                out[4..8].copy_from_slice(&v4.ip().octets());
+                                eff_bound = out;
+                            }
+                            std::net::SocketAddr::V6(v6) => {
+                                let mut out = vec![0u8; 28];
+                                out[0] = 23;
+                                out[2..4].copy_from_slice(&v6.port().to_be_bytes());
+                                out[8..24].copy_from_slice(&v6.ip().octets());
+                                eff_bound = out;
+                            }
+                        }
+                    } else if let Ok(ip) = spec.parse::<std::net::IpAddr>() {
+                        let orig_port = if eff_bound.len() >= 4 {
+                            u16::from_be_bytes([eff_bound[2], eff_bound[3]])
+                        } else {
+                            0
+                        };
+                        match ip {
+                            std::net::IpAddr::V4(v4) => {
+                                let mut out = vec![0u8; 16];
+                                out[0] = 2;
+                                out[2..4].copy_from_slice(&orig_port.to_be_bytes());
+                                out[4..8].copy_from_slice(&v4.octets());
+                                eff_bound = out;
+                            }
+                            std::net::IpAddr::V6(v6) => {
+                                let mut out = vec![0u8; 28];
+                                out[0] = 23;
+                                out[2..4].copy_from_slice(&orig_port.to_be_bytes());
+                                out[8..24].copy_from_slice(&v6.octets());
+                                eff_bound = out;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !eff_bound.is_empty() {
             if bind_ptr.is_null() {
                 bind_ok = false;
                 report.sockets_failed.push(target_val);
@@ -3358,16 +4323,31 @@ unsafe fn reconstruct_pinned_winsock_sockets(
                 let orig_bind: WsBindFn = std::mem::transmute(bind_ptr);
                 let mut brc = orig_bind(
                     created_sock,
-                    bound_sockaddr.as_ptr() as *const SOCKADDR,
-                    bound_sockaddr.len() as i32,
+                    eff_bound.as_ptr() as *const SOCKADDR,
+                    eff_bound.len() as i32,
                 );
+                if brc == 0 && explicit_ephem_rebind && !gsn_ptr.is_null() {
+                    let gsn: WsGetsocknameFn = std::mem::transmute(gsn_ptr);
+                    let mut storage = [0u8; 128];
+                    let mut slen = 128i32;
+                    if gsn(created_sock, storage.as_mut_ptr(), &mut slen) == 0
+                        && slen >= 4
+                        && slen <= 128
+                    {
+                        let assigned_port = u16::from_be_bytes([storage[2], storage[3]]);
+                        actual_sockaddrs.insert(target_val, storage[..slen as usize].to_vec());
+                        report
+                            .socket_ephemeral_fallbacks
+                            .push((target_val, assigned_port));
+                    }
+                }
                 if brc != 0 && matches!(WSAGetLastError().0, 10048 | 10013) {
                     for _ in 0..250 {
                         Sleep(10);
                         brc = orig_bind(
                             created_sock,
-                            bound_sockaddr.as_ptr() as *const SOCKADDR,
-                            bound_sockaddr.len() as i32,
+                            eff_bound.as_ptr() as *const SOCKADDR,
+                            eff_bound.len() as i32,
                         );
                         if brc == 0 || !matches!(WSAGetLastError().0, 10048 | 10013) {
                             break;
@@ -3375,11 +4355,11 @@ unsafe fn reconstruct_pinned_winsock_sockets(
                     }
                 }
                 if brc != 0 {
-                    if !strict_fidelity
+                    if (!strict_fidelity || rebind_listen_ip.is_some())
                         && matches!(WSAGetLastError().0, 10048 | 10013)
-                        && bound_sockaddr.len() >= 16
+                        && eff_bound.len() >= 16
                     {
-                        let mut ephemeral = bound_sockaddr.clone();
+                        let mut ephemeral = eff_bound.clone();
                         ephemeral[2] = 0;
                         ephemeral[3] = 0;
                         let ebrc = orig_bind(

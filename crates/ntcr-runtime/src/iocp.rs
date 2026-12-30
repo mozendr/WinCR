@@ -291,12 +291,118 @@ pub static FN_WS_GETSOCKOPT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 pub static FN_WS_SEND: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 pub static FN_WS_SELECT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 pub static ORIG_ACCEPT_EX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-static ORIG_CONNECT_EX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+pub static ORIG_CONNECT_EX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
 pub fn store_orig_accept_ex(ptr: *mut c_void) {
     if !ptr.is_null() {
         ORIG_ACCEPT_EX.store(ptr, Ordering::Release);
     }
+}
+
+pub fn store_orig_connect_ex(ptr: *mut c_void) {
+    if !ptr.is_null() {
+        ORIG_CONNECT_EX.store(ptr, Ordering::Release);
+    }
+}
+
+#[inline(never)]
+unsafe fn call_orig_nt_wait_alert_tid(address: *mut c_void, timeout: *mut i64) -> i32 {
+    let orig: NtWaitForAlertByThreadIdFn =
+        std::mem::transmute(ORIG_NT_WAIT_ALERT_TID.load(Ordering::Acquire));
+    orig(address, timeout)
+}
+
+#[inline(never)]
+unsafe fn call_orig_nt_remove_iocp(
+    iocp_handle: *mut c_void,
+    key_context: *mut usize,
+    apc_context: *mut usize,
+    io_status_block: *mut IoStatusBlock,
+    timeout: *mut i64,
+) -> i32 {
+    let orig: NtRemoveIoCompletionFn =
+        std::mem::transmute(ORIG_NT_REMOVE_IOCP.load(Ordering::Acquire));
+    orig(iocp_handle, key_context, apc_context, io_status_block, timeout)
+}
+
+#[inline(never)]
+unsafe fn call_orig_nt_remove_iocp_ex(
+    iocp_handle: *mut c_void,
+    io_completion_info: *mut FileIoCompletionInformation,
+    count: u32,
+    num_entries_removed: *mut u32,
+    timeout: *mut i64,
+    alertable: u8,
+) -> i32 {
+    let orig: NtRemoveIoCompletionExFn =
+        std::mem::transmute(ORIG_NT_REMOVE_IOCP_EX.load(Ordering::Acquire));
+    orig(
+        iocp_handle,
+        io_completion_info,
+        count,
+        num_entries_removed,
+        timeout,
+        alertable,
+    )
+}
+
+#[inline(never)]
+unsafe fn call_orig_nt_read_file(
+    file_handle: *mut c_void,
+    event: *mut c_void,
+    apc_routine: *mut c_void,
+    apc_context: *mut c_void,
+    io_status_block: *mut IoStatusBlock,
+    buffer: *mut c_void,
+    length: u32,
+    byte_offset: *const i64,
+    key: *const u32,
+) -> i32 {
+    let orig: NtReadFileFn = std::mem::transmute(ORIG_NT_READ_FILE.load(Ordering::Acquire));
+    orig(
+        file_handle,
+        event,
+        apc_routine,
+        apc_context,
+        io_status_block,
+        buffer,
+        length,
+        byte_offset,
+        key,
+    )
+}
+
+#[inline(never)]
+unsafe fn call_eff_ws_select(
+    nfds: i32,
+    readfds: *mut WinFdSet,
+    writefds: *mut WinFdSet,
+    exceptfds: *mut WinFdSet,
+    timeout: *const WinTimeval,
+) -> i32 {
+    let orig_sel = ORIG_WS_SELECT.load(Ordering::Acquire);
+    let eff = if !orig_sel.is_null() {
+        orig_sel
+    } else {
+        FN_WS_SELECT.load(Ordering::Acquire)
+    };
+    if eff.is_null() {
+        return 1;
+    }
+    let sel: WsSelectFn = std::mem::transmute(eff);
+    sel(nfds, readfds, writefds, exceptfds, timeout)
+}
+
+#[inline(never)]
+unsafe fn call_orig_ws_accept(s: usize, addr: *mut SOCKADDR, addrlen: *mut i32) -> usize {
+    let orig: WsAcceptFn = std::mem::transmute(ORIG_WS_ACCEPT.load(Ordering::Acquire));
+    orig(s, addr, addrlen)
+}
+
+#[inline(never)]
+unsafe fn call_orig_ws_recv(s: usize, buf: *mut u8, len: i32, flags: i32) -> i32 {
+    let orig: WsRecvFn = std::mem::transmute(ORIG_WS_RECV.load(Ordering::Acquire));
+    orig(s, buf, len, flags)
 }
 
 static TID_REMAP_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -619,7 +725,6 @@ pub unsafe extern "system" fn hook_rtl_wait_on_address(
 
     check_quiesce_barrier();
     let _wait_cnt = KernelWaitCounter::enter();
-    let orig_wait: NtWaitForAlertByThreadIdFn = std::mem::transmute(wait_ptr);
     let addr_u64 = address as u64;
     let mut cur_tid = GetCurrentThreadId();
     let mut cur_pid = real_current_pid_fast();
@@ -650,7 +755,7 @@ pub unsafe extern "system" fn hook_rtl_wait_on_address(
                 slice_100ns = -rem_100ns;
             }
         }
-        let _ = orig_wait(address as *mut c_void, &mut slice_100ns);
+        let _ = call_orig_nt_wait_alert_tid(address as *mut c_void, &mut slice_100ns);
         let now_pid = real_current_pid_fast();
         if now_pid != cur_pid {
             cur_pid = now_pid;
@@ -714,17 +819,15 @@ pub unsafe extern "system" fn hook_nt_wait_for_alert_by_thread_id(
     address: *mut c_void,
     timeout: *mut i64,
 ) -> i32 {
-    let orig: NtWaitForAlertByThreadIdFn =
-        std::mem::transmute(ORIG_NT_WAIT_ALERT_TID.load(Ordering::Acquire));
     if !is_ledger_active() || is_in_reentrancy() {
-        return orig(address, timeout);
+        return call_orig_nt_wait_alert_tid(address, timeout);
     }
     check_quiesce_barrier();
     let st = {
         let _wait_cnt = KernelWaitCounter::enter();
         let mut pid_before = real_current_pid_fast();
         loop {
-            let st = orig(address, timeout);
+            let st = call_orig_nt_wait_alert_tid(address, timeout);
             if real_current_pid_fast() != pid_before {
                 pid_before = real_current_pid_fast();
                 if st != 0 {
@@ -797,17 +900,27 @@ pub unsafe extern "system" fn hook_nt_remove_io_completion(
     io_status_block: *mut IoStatusBlock,
     timeout: *mut i64,
 ) -> i32 {
-    let orig: NtRemoveIoCompletionFn =
-        std::mem::transmute(ORIG_NT_REMOVE_IOCP.load(Ordering::Acquire));
     if !is_ledger_active() || is_in_reentrancy() {
-        return orig(iocp_handle, key_context, apc_context, io_status_block, timeout);
+        return call_orig_nt_remove_iocp(
+            iocp_handle,
+            key_context,
+            apc_context,
+            io_status_block,
+            timeout,
+        );
     }
     check_quiesce_barrier();
     let st = {
         let _wait_cnt = KernelWaitCounter::enter();
         let mut pid_before = real_current_pid_fast();
         loop {
-            let st = orig(iocp_handle, key_context, apc_context, io_status_block, timeout);
+            let st = call_orig_nt_remove_iocp(
+                iocp_handle,
+                key_context,
+                apc_context,
+                io_status_block,
+                timeout,
+            );
             if real_current_pid_fast() != pid_before {
                 pid_before = real_current_pid_fast();
                 if st != 0 {
@@ -832,10 +945,8 @@ pub unsafe extern "system" fn hook_nt_remove_io_completion_ex(
     timeout: *mut i64,
     alertable: u8,
 ) -> i32 {
-    let orig: NtRemoveIoCompletionExFn =
-        std::mem::transmute(ORIG_NT_REMOVE_IOCP_EX.load(Ordering::Acquire));
     if !is_ledger_active() || is_in_reentrancy() {
-        return orig(
+        return call_orig_nt_remove_iocp_ex(
             iocp_handle,
             io_completion_info,
             count,
@@ -849,7 +960,7 @@ pub unsafe extern "system" fn hook_nt_remove_io_completion_ex(
         let _wait_cnt = KernelWaitCounter::enter();
         let mut pid_before = real_current_pid_fast();
         loop {
-            let st = orig(
+            let st = call_orig_nt_remove_iocp_ex(
                 iocp_handle,
                 io_completion_info,
                 count,
@@ -1304,7 +1415,6 @@ pub unsafe extern "system" fn hook_nt_read_file(
     byte_offset: *const i64,
     key: *const u32,
 ) -> i32 {
-    let orig: NtReadFileFn = std::mem::transmute(ORIG_NT_READ_FILE.load(Ordering::Acquire));
     if !is_ledger_active()
         || is_in_reentrancy()
         || !event.is_null()
@@ -1314,7 +1424,7 @@ pub unsafe extern "system" fn hook_nt_read_file(
         || length == 0
         || file_handle.is_null()
     {
-        return orig(
+        return call_orig_nt_read_file(
             file_handle,
             event,
             apc_routine,
@@ -1354,9 +1464,7 @@ pub unsafe extern "system" fn hook_nt_read_file(
     };
 
     if is_sync_byte_pipe {
-        let delay_ptr = crate::ledger::ORIG_NT_DELAY_EXEC.load(Ordering::Acquire);
-        if !delay_ptr.is_null() {
-            let orig_delay: crate::ledger::NtDelayExecutionFn = std::mem::transmute(delay_ptr);
+        if !crate::ledger::ORIG_NT_DELAY_EXEC.load(Ordering::Acquire).is_null() {
             check_quiesce_barrier();
             let _wait_cnt = KernelWaitCounter::enter();
             loop {
@@ -1373,13 +1481,13 @@ pub unsafe extern "system" fn hook_nt_read_file(
                     break;
                 }
                 let mut rel_5ms: i64 = -50_000;
-                let _ = orig_delay(0, &mut rel_5ms);
+                let _ = crate::ledger::call_orig_nt_delay_exec(0, &mut rel_5ms);
                 check_quiesce_barrier();
             }
         }
     }
 
-    orig(
+    call_orig_nt_read_file(
         file_handle,
         event,
         apc_routine,
@@ -2007,22 +2115,18 @@ pub unsafe extern "system" fn hook_ws_accept(
     addr: *mut SOCKADDR,
     addrlen: *mut i32,
 ) -> usize {
-    let orig: WsAcceptFn = std::mem::transmute(ORIG_WS_ACCEPT.load(Ordering::Acquire));
     if !is_ledger_active() || is_in_reentrancy() {
-        return orig(s, addr, addrlen);
+        return call_orig_ws_accept(s, addr, addrlen);
     }
     if !is_socket_non_blocking(s as u64) {
-        let orig_sel = ORIG_WS_SELECT.load(Ordering::Acquire);
-        let sel_ptr = if !orig_sel.is_null() {
-            orig_sel
-        } else {
-            FN_WS_SELECT.load(Ordering::Acquire)
-        };
-        if !sel_ptr.is_null() {
-            let sel: WsSelectFn = std::mem::transmute(sel_ptr);
+        let has_sel = !ORIG_WS_SELECT.load(Ordering::Acquire).is_null()
+            || !FN_WS_SELECT.load(Ordering::Acquire).is_null();
+        if has_sel {
             check_quiesce_barrier();
             let _wait_cnt = KernelWaitCounter::enter();
+            let mut pid_before = crate::arena::real_current_pid_fast();
             loop {
+                check_quiesce_barrier();
                 let mut rfds = WinFdSet {
                     fd_count: 1,
                     fd_array: [s],
@@ -2035,7 +2139,12 @@ pub unsafe extern "system" fn hook_ws_accept(
                     tv_sec: 0,
                     tv_usec: 25_000,
                 };
-                let r = sel(0, &mut rfds, null_mut(), &mut efds, &tv);
+                let r = call_eff_ws_select(0, &mut rfds, null_mut(), &mut efds, &tv);
+                let pid_now = crate::arena::real_current_pid_fast();
+                if pid_now != pid_before {
+                    pid_before = pid_now;
+                    continue;
+                }
                 if r != 0 {
                     break;
                 }
@@ -2044,7 +2153,7 @@ pub unsafe extern "system" fn hook_ws_accept(
     }
     let acc = {
         let _g = ReentrancyGuard::force_enter();
-        orig(s, addr, addrlen)
+        call_orig_ws_accept(s, addr, addrlen)
     };
     if acc != usize::MAX {
         register_accepted_socket_from_listener(s, acc);
@@ -2079,9 +2188,8 @@ pub unsafe extern "system" fn hook_ws_recv(
     len: i32,
     flags: i32,
 ) -> i32 {
-    let orig: WsRecvFn = std::mem::transmute(ORIG_WS_RECV.load(Ordering::Acquire));
     if !is_ledger_active() || is_in_reentrancy() {
-        return orig(s, buf, len, flags);
+        return call_orig_ws_recv(s, buf, len, flags);
     }
     if !buf.is_null() && len > 0 {
         let peek = (flags & MSG_PEEK_FLAG) != 0;
@@ -2090,14 +2198,9 @@ pub unsafe extern "system" fn hook_ws_recv(
         }
     }
     if !is_socket_non_blocking(s as u64) {
-        let sel_ptr = ORIG_WS_SELECT.load(Ordering::Acquire);
-        let eff_sel = if !sel_ptr.is_null() {
-            sel_ptr
-        } else {
-            FN_WS_SELECT.load(Ordering::Acquire)
-        };
-        if !eff_sel.is_null() {
-            let sel: WsSelectFn = std::mem::transmute(eff_sel);
+        let has_sel = !ORIG_WS_SELECT.load(Ordering::Acquire).is_null()
+            || !FN_WS_SELECT.load(Ordering::Acquire).is_null();
+        if has_sel {
             let mut rcv_timeout_ms = 0u32;
             let gso_ptr = FN_WS_GETSOCKOPT.load(Ordering::Acquire);
             if !gso_ptr.is_null() {
@@ -2117,6 +2220,7 @@ pub unsafe extern "system" fn hook_ws_recv(
             };
             check_quiesce_barrier();
             let _wait_cnt = KernelWaitCounter::enter();
+            let mut pid_before = crate::arena::real_current_pid_fast();
             loop {
                 check_quiesce_barrier();
                 if !buf.is_null() && len > 0 {
@@ -2149,7 +2253,12 @@ pub unsafe extern "system" fn hook_ws_recv(
                     tv_sec: 0,
                     tv_usec: wait_us,
                 };
-                let r = sel(0, &mut rfds, null_mut(), &mut efds, &tv);
+                let r = call_eff_ws_select(0, &mut rfds, null_mut(), &mut efds, &tv);
+                let pid_now = crate::arena::real_current_pid_fast();
+                if pid_now != pid_before {
+                    pid_before = pid_now;
+                    continue;
+                }
                 if r != 0 {
                     break;
                 }
@@ -2162,7 +2271,7 @@ pub unsafe extern "system" fn hook_ws_recv(
             }
         }
     }
-    orig(s, buf, len, flags)
+    call_orig_ws_recv(s, buf, len, flags)
 }
 
 pub unsafe extern "system" fn hook_wsa_recv(

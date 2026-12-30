@@ -40,6 +40,7 @@ static CONTROL_TID: AtomicU32 = AtomicU32::new(0);
 static CONTROL_READY: AtomicBool = AtomicBool::new(false);
 static CHECKPOINT_PREPARED: AtomicBool = AtomicBool::new(false);
 static WRITE_WATCH_EPOCH: AtomicU64 = AtomicU64::new(0);
+static SAVED_PRE_CKPT_EPOCH: AtomicU64 = AtomicU64::new(0);
 static CTL_PIPE_SLOT_A: AtomicU64 = AtomicU64::new(0);
 static CTL_PIPE_SLOT_B: AtomicU64 = AtomicU64::new(0);
 static CACHED_CRT_LAYOUTS: Mutex<Vec<(usize, ProbeCrtLayout)>> = Mutex::new(Vec::new());
@@ -353,8 +354,14 @@ fn build_snapshot(drain_iocp: bool, epoch_override: Option<u64>) -> RuntimeState
     if cb != 0 && cb != ca {
         control_pipe_handles.push(cb);
     }
-    let (gpu_staged_file, gpu_staged_payload_file, gpu_unsupported_reason) =
-        crate::cuda::current_gpu_snapshot_fields();
+    let (
+        gpu_staged_file,
+        gpu_staged_payload_file,
+        gpu_staged_shm_name,
+        gpu_staged_shm_meta_len,
+        gpu_staged_shm_payload_len,
+        gpu_unsupported_reason,
+    ) = crate::cuda::current_gpu_snapshot_fields();
     RuntimeStateSnapshot {
         pid,
         control_tid: CONTROL_TID.load(Ordering::Acquire),
@@ -388,6 +395,9 @@ fn build_snapshot(drain_iocp: bool, epoch_override: Option<u64>) -> RuntimeState
             .unwrap_or_else(|| WRITE_WATCH_EPOCH.load(Ordering::Acquire)),
         gpu_staged_file,
         gpu_staged_payload_file,
+        gpu_staged_shm_name,
+        gpu_staged_shm_meta_len,
+        gpu_staged_shm_payload_len,
         gpu_unsupported_reason,
     }
 }
@@ -486,6 +496,20 @@ unsafe fn handle_one_client(pipe: HANDLE) {
             let _ = discover_local_crt_layouts();
             ControlResponse::State(build_snapshot(false, None))
         }
+        Ok(ControlRequest::ExportSealedGpuShm) => {
+            match crate::cuda::export_sealed_gpu_weights_to_shm() {
+                Ok((has_cuda, shm_name, meta_len, payload_len)) => {
+                    ControlResponse::SealedGpuExported {
+                        has_cuda,
+                        shm_name,
+                        meta_len,
+                        payload_len,
+                        unsupported_reason: None,
+                    }
+                }
+                Err(e) => ControlResponse::Error(e),
+            }
+        }
         Ok(ControlRequest::PrepareCheckpoint {
             quiesce_workers,
             parent_gpu_hints,
@@ -500,6 +524,7 @@ unsafe fn handle_one_client(pipe: HANDLE) {
                 owned_prepare = true;
                 let _ = discover_local_crt_layouts();
                 let prev_epoch = WRITE_WATCH_EPOCH.swap(0, Ordering::AcqRel);
+                SAVED_PRE_CKPT_EPOCH.store(prev_epoch, Ordering::Release);
                 if quiesce_workers {
                     set_quiesce(true);
                     let full_target = tracked_worker_count().saturating_add(1);
@@ -522,6 +547,46 @@ unsafe fn handle_one_client(pipe: HANDLE) {
                         ControlResponse::Prepared(build_snapshot(true, Some(prev_epoch)))
                     }
                     Err(gpu_err) => {
+                        SAVED_PRE_CKPT_EPOCH.store(0, Ordering::Release);
+                        WRITE_WATCH_EPOCH.store(prev_epoch, Ordering::Release);
+                        crate::cuda::resume_after_checkpoint();
+                        set_quiesce(false);
+                        CHECKPOINT_PREPARED.store(false, Ordering::Release);
+                        owned_prepare = false;
+                        ControlResponse::Error(gpu_err)
+                    }
+                }
+            }
+        }
+        Ok(ControlRequest::PrepareMigrationCutoverShm { parent_gpu_hints }) => {
+            if CHECKPOINT_PREPARED
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                ControlResponse::Error("checkpoint already in progress for target".into())
+            } else {
+                owned_prepare = true;
+                let _ = discover_local_crt_layouts();
+                let prev_epoch = WRITE_WATCH_EPOCH.swap(0, Ordering::AcqRel);
+                SAVED_PRE_CKPT_EPOCH.store(prev_epoch, Ordering::Release);
+                set_quiesce(true);
+                let full_target = tracked_worker_count().saturating_add(1);
+                let deadline = Instant::now() + Duration::from_millis(350);
+                loop {
+                    if parked_or_waiting_worker_count() >= full_target
+                        || Instant::now() >= deadline
+                    {
+                        break;
+                    }
+                    Sleep(1);
+                }
+                match crate::cuda::quiesce_and_stage_gpu_snapshot_to_shm(&parent_gpu_hints) {
+                    Ok(_) => {
+                        lock_all_arenas_for_checkpoint();
+                        ControlResponse::Prepared(build_snapshot(true, Some(prev_epoch)))
+                    }
+                    Err(gpu_err) => {
+                        SAVED_PRE_CKPT_EPOCH.store(0, Ordering::Release);
                         WRITE_WATCH_EPOCH.store(prev_epoch, Ordering::Release);
                         crate::cuda::resume_after_checkpoint();
                         set_quiesce(false);
@@ -533,6 +598,15 @@ unsafe fn handle_one_client(pipe: HANDLE) {
             }
         }
         Ok(ControlRequest::ResumeExecution) => {
+            let saved_ep = SAVED_PRE_CKPT_EPOCH.swap(0, Ordering::AcqRel);
+            if saved_ep != 0 {
+                let _ = WRITE_WATCH_EPOCH.compare_exchange(
+                    0,
+                    saved_ep,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
             unlock_all_arenas_after_checkpoint();
             crate::cuda::resume_after_checkpoint();
             set_quiesce(false);
@@ -540,6 +614,7 @@ unsafe fn handle_one_client(pipe: HANDLE) {
             ControlResponse::Resumed
         }
         Ok(ControlRequest::SetWriteWatchEpoch { epoch }) => {
+            SAVED_PRE_CKPT_EPOCH.store(0, Ordering::Release);
             WRITE_WATCH_EPOCH.store(epoch, Ordering::Release);
             ControlResponse::EpochSet
         }

@@ -1144,6 +1144,438 @@ pub fn csprng_u64_nonzero() -> Result<u64> {
     Ok(1)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct DelayImportDescriptorInfo {
+    pub dll_name_lower: String,
+    pub phmod_rva: u32,
+    pub iat_rva: u32,
+    pub int_rva: u32,
+    pub slot_count: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PeRelocInspection {
+    pub size_of_image: u64,
+    pub text_rva: u32,
+    pub text_vsize: u32,
+    pub text_blake3: [u8; 32],
+    pub export_fn_rvas: Vec<u32>,
+    pub primary_iat_rva: u32,
+    pub primary_iat_size: u32,
+    pub delay_imports: Vec<DelayImportDescriptorInfo>,
+}
+
+fn normalize_and_hash_pe_text(
+    mod_base: u64,
+    image: &[u8],
+    text_rva: u32,
+    text_vsize: u32,
+    reloc_rva: u32,
+    reloc_size: u32,
+    export_fn_rvas: &[u32],
+) -> [u8; 32] {
+    let t_start = text_rva as usize;
+    let t_end = t_start.saturating_add(text_vsize as usize).min(image.len());
+    if t_start >= t_end {
+        return [0u8; 32];
+    }
+    let mut text_buf = image[t_start..t_end].to_vec();
+    let t_len = text_buf.len();
+
+    if reloc_rva != 0 && reloc_size >= 8 {
+        let mut cur = reloc_rva as usize;
+        let end = cur.saturating_add(reloc_size as usize).min(image.len());
+        while cur + 8 <= end {
+            let page_rva = u32::from_le_bytes([
+                image[cur],
+                image[cur + 1],
+                image[cur + 2],
+                image[cur + 3],
+            ]);
+            let block_sz = u32::from_le_bytes([
+                image[cur + 4],
+                image[cur + 5],
+                image[cur + 6],
+                image[cur + 7],
+            ]) as usize;
+            if block_sz < 8 || cur + block_sz > end {
+                break;
+            }
+            let entries = (block_sz - 8) / 2;
+            for ei in 0..entries {
+                let eoff = cur + 8 + ei * 2;
+                let entry = u16::from_le_bytes([image[eoff], image[eoff + 1]]);
+                let rtype = entry >> 12;
+                let roff = (entry & 0x0FFF) as u32;
+                let target_rva = page_rva.saturating_add(roff) as usize;
+                if rtype == 10 && target_rva >= t_start && target_rva + 8 <= t_start + t_len {
+                    let rel = target_rva - t_start;
+                    let raw = u64::from_le_bytes(text_buf[rel..rel + 8].try_into().unwrap());
+                    let norm = raw.wrapping_sub(mod_base);
+                    text_buf[rel..rel + 8].copy_from_slice(&norm.to_le_bytes());
+                } else if rtype == 3 && target_rva >= t_start && target_rva + 4 <= t_start + t_len
+                {
+                    let rel = target_rva - t_start;
+                    let raw = u32::from_le_bytes(text_buf[rel..rel + 4].try_into().unwrap());
+                    let norm = raw.wrapping_sub(mod_base as u32);
+                    text_buf[rel..rel + 4].copy_from_slice(&norm.to_le_bytes());
+                }
+            }
+            cur += block_sz;
+        }
+    }
+
+    for &erva in export_fn_rvas {
+        let e = erva as usize;
+        if e >= t_start && e < t_start + t_len {
+            let rel = e - t_start;
+            let wipe_end = (rel + 16).min(t_len);
+            for b in &mut text_buf[rel..wipe_end] {
+                *b = 0;
+            }
+        }
+    }
+
+    *blake3::hash(&text_buf).as_bytes()
+}
+
+fn parse_pe_reloc_inspection_from_bytes(mod_base: u64, image: &[u8]) -> Option<PeRelocInspection> {
+    if image.len() < 0x200 || u16::from_le_bytes([image[0], image[1]]) != 0x5A4D {
+        return None;
+    }
+    let lfanew = u32::from_le_bytes([image[0x3C], image[0x3D], image[0x3E], image[0x3F]]) as usize;
+    if lfanew == 0 || lfanew + 24 + 240 > image.len() {
+        return None;
+    }
+    if u32::from_le_bytes([
+        image[lfanew],
+        image[lfanew + 1],
+        image[lfanew + 2],
+        image[lfanew + 3],
+    ]) != 0x0000_4550
+    {
+        return None;
+    }
+    let num_sec = u16::from_le_bytes([image[lfanew + 6], image[lfanew + 7]]) as usize;
+    let opt_sz = u16::from_le_bytes([image[lfanew + 20], image[lfanew + 21]]) as usize;
+    let opt = lfanew + 24;
+    if u16::from_le_bytes([image[opt], image[opt + 1]]) != 0x20B {
+        return None;
+    }
+    let size_of_image = u32::from_le_bytes([
+        image[opt + 56],
+        image[opt + 57],
+        image[opt + 58],
+        image[opt + 59],
+    ]) as u64;
+    let num_rvas = u32::from_le_bytes([
+        image[opt + 108],
+        image[opt + 109],
+        image[opt + 110],
+        image[opt + 111],
+    ]) as usize;
+
+    let read_dd = |idx: usize| -> (u32, u32) {
+        if idx >= num_rvas || opt + 112 + (idx + 1) * 8 > image.len() {
+            return (0, 0);
+        }
+        let off = opt + 112 + idx * 8;
+        let rva = u32::from_le_bytes([image[off], image[off + 1], image[off + 2], image[off + 3]]);
+        let sz = u32::from_le_bytes([
+            image[off + 4],
+            image[off + 5],
+            image[off + 6],
+            image[off + 7],
+        ]);
+        (rva, sz)
+    };
+
+    let (exp_rva, exp_sz) = read_dd(0);
+    let (reloc_rva, reloc_sz) = read_dd(5);
+    let (primary_iat_rva, primary_iat_size) = read_dd(12);
+    let (delay_rva, delay_sz) = read_dd(13);
+
+    let sec_base = opt + opt_sz;
+    if num_sec == 0 || num_sec > 96 || sec_base + num_sec * 40 > image.len() {
+        return None;
+    }
+    let mut text_rva = 0u32;
+    let mut text_vsize = 0u32;
+    for si in 0..num_sec {
+        let s = &image[sec_base + si * 40..sec_base + (si + 1) * 40];
+        let chars = u32::from_le_bytes([s[36], s[37], s[38], s[39]]);
+        if s.starts_with(b".text\0") || (text_rva == 0 && (chars & 0x2000_0000) != 0) {
+            text_vsize = u32::from_le_bytes([s[8], s[9], s[10], s[11]]);
+            text_rva = u32::from_le_bytes([s[12], s[13], s[14], s[15]]);
+            if s.starts_with(b".text\0") {
+                break;
+            }
+        }
+    }
+
+    let mut export_fn_rvas = Vec::new();
+    if exp_rva != 0 && exp_sz >= 40 && (exp_rva as usize) + 40 <= image.len() {
+        let e = exp_rva as usize;
+        let n_funcs =
+            u32::from_le_bytes([image[e + 20], image[e + 21], image[e + 22], image[e + 23]])
+                as usize;
+        let funcs_rva =
+            u32::from_le_bytes([image[e + 28], image[e + 29], image[e + 30], image[e + 31]])
+                as usize;
+        if funcs_rva != 0 && n_funcs <= 131_072 && funcs_rva + n_funcs * 4 <= image.len() {
+            for fi in 0..n_funcs {
+                let foff = funcs_rva + fi * 4;
+                let rva = u32::from_le_bytes([
+                    image[foff],
+                    image[foff + 1],
+                    image[foff + 2],
+                    image[foff + 3],
+                ]);
+                let is_fwd = rva >= exp_rva && rva < exp_rva.saturating_add(exp_sz);
+                if rva != 0 && !is_fwd {
+                    export_fn_rvas.insert(
+                        export_fn_rvas.binary_search(&rva).unwrap_or_else(|p| p),
+                        rva,
+                    );
+                }
+            }
+            export_fn_rvas.dedup();
+        }
+    }
+
+    let mut delay_imports = Vec::new();
+    if delay_rva != 0 && delay_sz >= 32 {
+        let mut dcur = delay_rva as usize;
+        let dend = dcur.saturating_add(delay_sz as usize).min(image.len());
+        while dcur + 32 <= dend {
+            let dll_name_rva = u32::from_le_bytes([
+                image[dcur + 4],
+                image[dcur + 5],
+                image[dcur + 6],
+                image[dcur + 7],
+            ]);
+            let phmod_rva = u32::from_le_bytes([
+                image[dcur + 8],
+                image[dcur + 9],
+                image[dcur + 10],
+                image[dcur + 11],
+            ]);
+            let iat_rva = u32::from_le_bytes([
+                image[dcur + 12],
+                image[dcur + 13],
+                image[dcur + 14],
+                image[dcur + 15],
+            ]);
+            let int_rva = u32::from_le_bytes([
+                image[dcur + 16],
+                image[dcur + 17],
+                image[dcur + 18],
+                image[dcur + 19],
+            ]);
+            if dll_name_rva == 0 && iat_rva == 0 {
+                break;
+            }
+            let mut dll_name_lower = String::new();
+            let noff = dll_name_rva as usize;
+            if noff > 0 && noff < image.len() {
+                let mut nend = noff;
+                while nend < image.len() && nend - noff < 260 && image[nend] != 0 {
+                    nend += 1;
+                }
+                if let Ok(s) = std::str::from_utf8(&image[noff..nend]) {
+                    dll_name_lower = s.to_ascii_lowercase();
+                }
+            }
+            let mut slot_count = 0usize;
+            let table_rva = if int_rva != 0 { int_rva } else { iat_rva } as usize;
+            if table_rva > 0 && table_rva + 8 <= image.len() {
+                while slot_count < 16384 && table_rva + (slot_count + 1) * 8 <= image.len() {
+                    let qoff = table_rva + slot_count * 8;
+                    let q = u64::from_le_bytes(image[qoff..qoff + 8].try_into().unwrap());
+                    if q == 0 {
+                        break;
+                    }
+                    slot_count += 1;
+                }
+            }
+            if iat_rva != 0 && slot_count > 0 {
+                delay_imports.push(DelayImportDescriptorInfo {
+                    dll_name_lower,
+                    phmod_rva,
+                    iat_rva,
+                    int_rva,
+                    slot_count,
+                });
+            }
+            dcur += 32;
+        }
+    }
+
+    let text_blake3 = if text_rva != 0 && text_vsize != 0 {
+        normalize_and_hash_pe_text(
+            mod_base,
+            image,
+            text_rva,
+            text_vsize,
+            reloc_rva,
+            reloc_sz,
+            &export_fn_rvas,
+        )
+    } else {
+        [0u8; 32]
+    };
+
+    Some(PeRelocInspection {
+        size_of_image,
+        text_rva,
+        text_vsize,
+        text_blake3,
+        export_fn_rvas,
+        primary_iat_rva,
+        primary_iat_size,
+        delay_imports,
+    })
+}
+
+pub unsafe fn inspect_local_pe_reloc_metadata(mod_base: u64) -> Option<PeRelocInspection> {
+    if mod_base < 0x10000 {
+        return None;
+    }
+    let mut hdr_mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+    if windows::Win32::System::Memory::VirtualQuery(
+        Some(mod_base as usize as *const c_void),
+        &mut hdr_mbi,
+        size_of::<MEMORY_BASIC_INFORMATION>(),
+    ) == 0
+        || hdr_mbi.State != MEM_COMMIT
+    {
+        return None;
+    }
+    if *(mod_base as *const u16) != 0x5A4D {
+        return None;
+    }
+    let lfanew = *((mod_base + 0x3C) as *const u32) as u64;
+    if lfanew == 0 || lfanew > 0x10_0000 {
+        return None;
+    }
+    let nt = mod_base + lfanew;
+    if *(nt as *const u32) != 0x0000_4550 {
+        return None;
+    }
+    let size_of_image = *((nt + 24 + 56) as *const u32) as usize;
+    if size_of_image < 0x1000 || size_of_image > 256 * 1024 * 1024 {
+        return None;
+    }
+    let mut image = vec![0u8; size_of_image];
+    let mut off = 0usize;
+    while off < size_of_image {
+        let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        let va = (mod_base as usize) + off;
+        if windows::Win32::System::Memory::VirtualQuery(
+            Some(va as *const c_void),
+            &mut mbi,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        ) == 0
+        {
+            break;
+        }
+        let step = mbi
+            .RegionSize
+            .saturating_sub(va.saturating_sub(mbi.BaseAddress as usize))
+            .min(size_of_image - off);
+        if step == 0 {
+            break;
+        }
+        if mbi.State == MEM_COMMIT && (mbi.Protect.0 & (0x100 | 0x01)) == 0 {
+            std::ptr::copy_nonoverlapping(va as *const u8, image[off..].as_mut_ptr(), step);
+        }
+        off += step;
+    }
+    parse_pe_reloc_inspection_from_bytes(mod_base, &image)
+}
+
+pub fn inspect_remote_pe_reloc_metadata(
+    h_proc: HANDLE,
+    mod_base: u64,
+    mod_size_hint: u64,
+) -> Option<PeRelocInspection> {
+    if mod_base < 0x10000 {
+        return None;
+    }
+    let mut hdr = [0u8; 0x1000];
+    let mut got = 0usize;
+    if unsafe {
+        ReadProcessMemory(
+            h_proc,
+            mod_base as usize as *const c_void,
+            hdr.as_mut_ptr() as *mut c_void,
+            hdr.len(),
+            Some(&mut got),
+        )
+    }
+    .is_err()
+        || got < 0x200
+    {
+        return None;
+    }
+    if u16::from_le_bytes([hdr[0], hdr[1]]) != 0x5A4D {
+        return None;
+    }
+    let lfanew = u32::from_le_bytes([hdr[0x3C], hdr[0x3D], hdr[0x3E], hdr[0x3F]]) as usize;
+    if lfanew == 0 || lfanew + 24 + 112 > got {
+        return None;
+    }
+    let size_of_image = u32::from_le_bytes([
+        hdr[lfanew + 24 + 56],
+        hdr[lfanew + 24 + 57],
+        hdr[lfanew + 24 + 58],
+        hdr[lfanew + 24 + 59],
+    ]) as usize;
+    let total = size_of_image.max(mod_size_hint as usize);
+    if total < 0x1000 || total > 256 * 1024 * 1024 {
+        return None;
+    }
+    let mut image = vec![0u8; total];
+    image[..got.min(total)].copy_from_slice(&hdr[..got.min(total)]);
+    let mut off = 0x1000usize;
+    while off < total {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let va = (mod_base as usize) + off;
+        if unsafe {
+            VirtualQueryEx(
+                h_proc,
+                Some(va as *const c_void),
+                &mut mbi,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        } == 0
+        {
+            break;
+        }
+        let step = mbi
+            .RegionSize
+            .saturating_sub(va.saturating_sub(mbi.BaseAddress as usize))
+            .min(total - off);
+        if step == 0 {
+            break;
+        }
+        if mbi.State == MEM_COMMIT && (mbi.Protect.0 & (0x100 | 0x01)) == 0 {
+            let mut r = 0usize;
+            let _ = unsafe {
+                ReadProcessMemory(
+                    h_proc,
+                    va as *const c_void,
+                    image[off..off + step].as_mut_ptr() as *mut c_void,
+                    step,
+                    Some(&mut r),
+                )
+            };
+        }
+        off += step;
+    }
+    parse_pe_reloc_inspection_from_bytes(mod_base, &image)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

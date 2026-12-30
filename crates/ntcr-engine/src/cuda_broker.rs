@@ -345,7 +345,14 @@ impl GpuWeightBroker {
                 if (api.cu_device_get_uuid)(&mut cur_uuid, cu_dev) == CUDA_SUCCESS
                     && cur_uuid != gs.device_uuid
                 {
-                    bail!("host GPU UUID mismatch in GpuWeightBroker");
+                    let portable_ok = gs.modules.iter().all(|m| {
+                        !m.image_bytes.is_empty()
+                            && !m.image_bytes.starts_with(b"\x7fELF")
+                            && String::from_utf8_lossy(&m.image_bytes).contains(".version")
+                    });
+                    if !portable_ok {
+                        bail!("host GPU UUID mismatch in GpuWeightBroker");
+                    }
                 }
             }
             let mut win32_sup = 0;
@@ -551,6 +558,357 @@ impl GpuWeightBroker {
 
             Ok(Some(broker))
         }
+    }
+
+    pub fn try_from_in_memory_sealed(
+        gs: &ntcr_format::GpuCheckpointState,
+        payload_blob: &[u8],
+        allow_portable_ptx: bool,
+    ) -> Result<Option<Self>> {
+        let sealed_extents: Vec<&GpuVmmExtentMeta> = gs
+            .extents
+            .iter()
+            .filter(|e| e.immutable_sealed && e.size > 0)
+            .collect();
+        if sealed_extents.is_empty() {
+            return Ok(None);
+        }
+
+        let api = BrokerDriverApi::get_cached()?;
+        let dev_ordinal = gs
+            .contexts
+            .first()
+            .map(|c| c.device_ordinal)
+            .unwrap_or(0);
+
+        unsafe {
+            let mut cu_dev: c_int = 0;
+            if (api.cu_device_get)(&mut cu_dev, dev_ordinal) != CUDA_SUCCESS {
+                bail!("cuDeviceGet({dev_ordinal}) failed in GpuWeightBroker");
+            }
+            let mut vmm_sup = 0;
+            let _ = (api.cu_device_get_attribute)(
+                &mut vmm_sup,
+                CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
+                cu_dev,
+            );
+            if vmm_sup == 0 {
+                return Ok(None);
+            }
+            if gs.device_uuid != [0u8; 16] {
+                let mut cur_uuid = [0u8; 16];
+                if (api.cu_device_get_uuid)(&mut cur_uuid, cu_dev) == CUDA_SUCCESS
+                    && cur_uuid != gs.device_uuid
+                {
+                    let portable_ok = allow_portable_ptx
+                        && gs.modules.iter().all(|m| {
+                            !m.image_bytes.is_empty()
+                                && !m.image_bytes.starts_with(b"\x7fELF")
+                                && String::from_utf8_lossy(&m.image_bytes).contains(".version")
+                        });
+                    if !portable_ok {
+                        bail!("host GPU UUID mismatch in GpuWeightBroker");
+                    }
+                }
+            }
+            let mut win32_sup = 0;
+            let _ = (api.cu_device_get_attribute)(
+                &mut win32_sup,
+                CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_WIN32_HANDLE_SUPPORTED,
+                cu_dev,
+            );
+            let mut kmt_sup = 0;
+            let _ = (api.cu_device_get_attribute)(
+                &mut kmt_sup,
+                CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_WIN32_KMT_HANDLE_SUPPORTED,
+                cu_dev,
+            );
+            if win32_sup == 0 && kmt_sup == 0 {
+                return Ok(None);
+            }
+
+            let mut raw_ctx: *mut c_void = null_mut();
+            let crc = (api.cu_ctx_create)(&mut raw_ctx, 0, cu_dev);
+            if crc != CUDA_SUCCESS || raw_ctx.is_null() {
+                bail!("cuCtxCreate_v2 failed in GpuWeightBroker: {crc}");
+            }
+
+            let mut broker = Self {
+                api,
+                broker_ctx: raw_ctx as usize,
+                extents: Vec::with_capacity(sealed_extents.len()),
+                shared_weights_bytes: 0,
+            };
+
+            for ext in sealed_extents {
+                let mut created: Option<(u64, usize, ExportedShareHandle)> = None;
+
+                if kmt_sup != 0 {
+                    let prop = CuMemAllocationPropRaw::device_pinned(
+                        cu_dev,
+                        CU_MEM_HANDLE_TYPE_WIN32_KMT,
+                        0,
+                    );
+                    let mut gran = 0usize;
+                    if (broker.api.cu_mem_get_granularity)(
+                        &mut gran,
+                        &prop,
+                        CU_MEM_ALLOC_GRANULARITY_MINIMUM,
+                    ) == CUDA_SUCCESS
+                        && gran > 0
+                    {
+                        let alloc_sz = (ext.size as usize).div_ceil(gran) * gran;
+                        if alloc_sz == ext.size as usize {
+                            let mut phys = 0u64;
+                            if (broker.api.cu_mem_create)(&mut phys, alloc_sz, &prop, 0)
+                                == CUDA_SUCCESS
+                            {
+                                let mut kmt_h = 0u32;
+                                if (broker.api.cu_mem_export_shareable)(
+                                    &mut kmt_h as *mut u32 as *mut c_void,
+                                    phys,
+                                    CU_MEM_HANDLE_TYPE_WIN32_KMT,
+                                    0,
+                                ) == CUDA_SUCCESS
+                                    && kmt_h != 0
+                                {
+                                    created =
+                                        Some((phys, gran, ExportedShareHandle::Win32Kmt(kmt_h)));
+                                } else {
+                                    let _ = (broker.api.cu_mem_release)(phys);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if created.is_none() && win32_sup != 0 {
+                    let sec_attr = Win32SecAttrRaw {
+                        n_length: std::mem::size_of::<Win32SecAttrRaw>() as u32,
+                        _pad0: 0,
+                        lp_security_descriptor: null_mut(),
+                        b_inherit_handle: 0,
+                        _pad1: 0,
+                    };
+                    let prop = CuMemAllocationPropRaw::device_pinned(
+                        cu_dev,
+                        CU_MEM_HANDLE_TYPE_WIN32,
+                        &sec_attr as *const Win32SecAttrRaw as usize,
+                    );
+                    let mut gran = 0usize;
+                    if (broker.api.cu_mem_get_granularity)(
+                        &mut gran,
+                        &prop,
+                        CU_MEM_ALLOC_GRANULARITY_MINIMUM,
+                    ) == CUDA_SUCCESS
+                        && gran > 0
+                    {
+                        let alloc_sz = (ext.size as usize).div_ceil(gran) * gran;
+                        if alloc_sz == ext.size as usize {
+                            let mut phys = 0u64;
+                            if (broker.api.cu_mem_create)(&mut phys, alloc_sz, &prop, 0)
+                                == CUDA_SUCCESS
+                            {
+                                let mut win32_h: *mut c_void = null_mut();
+                                if (broker.api.cu_mem_export_shareable)(
+                                    &mut win32_h as *mut *mut c_void as *mut c_void,
+                                    phys,
+                                    CU_MEM_HANDLE_TYPE_WIN32,
+                                    0,
+                                ) == CUDA_SUCCESS
+                                    && !win32_h.is_null()
+                                {
+                                    created = Some((
+                                        phys,
+                                        gran,
+                                        ExportedShareHandle::Win32Nt(win32_h as usize),
+                                    ));
+                                } else {
+                                    let _ = (broker.api.cu_mem_release)(phys);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let Some((phys, gran, export)) = created else {
+                    bail!(
+                        "failed exporting shareable VMM handle for migrated GPU extent 0x{:x}",
+                        ext.dptr
+                    );
+                };
+
+                let alloc_sz = ext.size as usize;
+                let mut tmp_dptr = 0u64;
+                let rrc = (broker.api.cu_mem_address_reserve)(&mut tmp_dptr, alloc_sz, gran, 0, 0);
+                if rrc != CUDA_SUCCESS || tmp_dptr == 0 {
+                    if let ExportedShareHandle::Win32Nt(h) = export {
+                        let _ = CloseHandle(HANDLE(h as *mut c_void));
+                    }
+                    let _ = (broker.api.cu_mem_release)(phys);
+                    bail!("cuMemAddressReserve failed in GpuWeightBroker: {rrc}");
+                }
+                let mrc = (broker.api.cu_mem_map)(tmp_dptr, alloc_sz, 0, phys, 0);
+                if mrc != CUDA_SUCCESS {
+                    let _ = (broker.api.cu_mem_address_free)(tmp_dptr, alloc_sz);
+                    if let ExportedShareHandle::Win32Nt(h) = export {
+                        let _ = CloseHandle(HANDLE(h as *mut c_void));
+                    }
+                    let _ = (broker.api.cu_mem_release)(phys);
+                    bail!("cuMemMap failed in GpuWeightBroker: {mrc}");
+                }
+                let rw_acc = CuMemAccessDesc {
+                    location: CuMemLocation {
+                        loc_type: CU_MEM_LOCATION_TYPE_DEVICE,
+                        id: cu_dev,
+                    },
+                    flags: CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+                };
+                let arc = (broker.api.cu_mem_set_access)(tmp_dptr, alloc_sz, &rw_acc, 1);
+                if arc != CUDA_SUCCESS {
+                    let _ = (broker.api.cu_mem_unmap)(tmp_dptr, alloc_sz);
+                    let _ = (broker.api.cu_mem_address_free)(tmp_dptr, alloc_sz);
+                    if let ExportedShareHandle::Win32Nt(h) = export {
+                        let _ = CloseHandle(HANDLE(h as *mut c_void));
+                    }
+                    let _ = (broker.api.cu_mem_release)(phys);
+                    bail!("cuMemSetAccess failed in GpuWeightBroker: {arc}");
+                }
+
+                let mut cursor = 0u64;
+                let mut upload_err: Option<anyhow::Error> = None;
+                for chunk in &ext.chunks {
+                    if chunk.offset != cursor {
+                        upload_err = Some(anyhow::anyhow!(
+                            "non-contiguous sealed GPU chunk at 0x{:x}+0x{:x}",
+                            ext.dptr,
+                            chunk.offset
+                        ));
+                        break;
+                    }
+                    let Some(poff) = chunk.payload_offset else {
+                        upload_err = Some(anyhow::anyhow!(
+                            "missing sealed GPU chunk payload offset at 0x{:x}+0x{:x}",
+                            ext.dptr,
+                            chunk.offset
+                        ));
+                        break;
+                    };
+                    let ps = poff as usize;
+                    let pe = ps.saturating_add(chunk.len as usize);
+                    if pe > payload_blob.len() {
+                        upload_err = Some(anyhow::anyhow!("truncated sealed GPU payload"));
+                        break;
+                    }
+                    let slice = &payload_blob[ps..pe];
+                    if *blake3::hash(slice).as_bytes() != chunk.blake3 {
+                        upload_err = Some(anyhow::anyhow!(
+                            "BLAKE3 mismatch on migrated sealed GPU chunk"
+                        ));
+                        break;
+                    }
+                    let urc = (broker.api.cu_memcpy_htod)(
+                        tmp_dptr + chunk.offset,
+                        slice.as_ptr() as *const c_void,
+                        chunk.len as usize,
+                    );
+                    if urc != CUDA_SUCCESS {
+                        upload_err =
+                            Some(anyhow::anyhow!("cuMemcpyHtoD_v2 failed in broker: {urc}"));
+                        break;
+                    }
+                    cursor += chunk.len as u64;
+                }
+                if upload_err.is_none() && cursor != ext.size {
+                    upload_err = Some(anyhow::anyhow!("incomplete sealed GPU extent upload"));
+                }
+
+                let src = (broker.api.cu_ctx_synchronize)();
+                let _ = (broker.api.cu_mem_unmap)(tmp_dptr, alloc_sz);
+                let _ = (broker.api.cu_mem_address_free)(tmp_dptr, alloc_sz);
+                if let Some(e) = upload_err {
+                    if let ExportedShareHandle::Win32Nt(h) = export {
+                        let _ = CloseHandle(HANDLE(h as *mut c_void));
+                    }
+                    let _ = (broker.api.cu_mem_release)(phys);
+                    return Err(e);
+                }
+                if src != CUDA_SUCCESS {
+                    if let ExportedShareHandle::Win32Nt(h) = export {
+                        let _ = CloseHandle(HANDLE(h as *mut c_void));
+                    }
+                    let _ = (broker.api.cu_mem_release)(phys);
+                    bail!("synchronizing migrated GPU weights failed in GpuWeightBroker: {src}");
+                }
+
+                broker.shared_weights_bytes += ext.size;
+                broker.extents.push(BrokeredExtent {
+                    extent_id: ext.extent_id,
+                    dptr: ext.dptr,
+                    size: ext.size,
+                    phys_handle: phys,
+                    export,
+                });
+            }
+
+            Ok(Some(broker))
+        }
+    }
+
+    pub fn build_specs_for_child(
+        &self,
+        child_process: HANDLE,
+    ) -> Result<Vec<SharedGpuExtentSpec>> {
+        let mut specs = Vec::with_capacity(self.extents.len());
+        let mut duplicated_remote: Vec<HANDLE> = Vec::new();
+        for ext in &self.extents {
+            let handle_kind = match ext.export {
+                ExportedShareHandle::Win32Nt(raw_h) => {
+                    let mut dup_in_child = HANDLE::default();
+                    let ok = unsafe {
+                        DuplicateHandle(
+                            GetCurrentProcess(),
+                            HANDLE(raw_h as *mut c_void),
+                            child_process,
+                            &mut dup_in_child,
+                            0,
+                            false,
+                            DUPLICATE_SAME_ACCESS,
+                        )
+                    };
+                    if let Err(e) = ok {
+                        for prev in duplicated_remote {
+                            unsafe {
+                                let _ = DuplicateHandle(
+                                    child_process,
+                                    prev,
+                                    HANDLE::default(),
+                                    null_mut(),
+                                    0,
+                                    false,
+                                    DUPLICATE_CLOSE_SOURCE,
+                                );
+                            }
+                        }
+                        return Err(e).context("DuplicateHandle(Win32 CUDA VMM handle) failed");
+                    }
+                    duplicated_remote.push(dup_in_child);
+                    SharedGpuHandleKind::Win32NtHandle {
+                        duplicated_handle_value: dup_in_child.0 as u64,
+                    }
+                }
+                ExportedShareHandle::Win32Kmt(kmt) => {
+                    SharedGpuHandleKind::Win32KmtHandle { kmt_handle: kmt }
+                }
+            };
+            specs.push(SharedGpuExtentSpec {
+                extent_id: ext.extent_id,
+                dptr: ext.dptr,
+                size: ext.size,
+                handle: handle_kind,
+            });
+        }
+        Ok(specs)
     }
 
     pub fn write_specs_for_child(

@@ -315,7 +315,7 @@ fn endpoints_match(a: &NormalizedSockEndpoint, b: &NormalizedSockEndpoint) -> bo
     a.raw_ip == b.raw_ip
 }
 
-fn build_prebuilt_resources_for_images(
+pub(crate) fn build_prebuilt_resources_for_images(
     images: &[(u32, &VerifiedImage)],
     is_tree: bool,
 ) -> Result<PrebuiltTreeResources> {
@@ -736,6 +736,7 @@ fn build_tree_tcp_reconnect_directives(
                         target_port: r_port,
                         handshake_token: tok,
                         is_ipv6: use_ipv6,
+                        target_ip: None,
                     },
                 });
         }
@@ -744,24 +745,17 @@ fn build_tree_tcp_reconnect_directives(
     Ok(out)
 }
 
-fn build_proxy_tcp_reconnect_directives(
-    proxy_pipe: &str,
-    leaf: &VerifiedImage,
-) -> Result<Vec<TcpReconnectDirective>> {
-    let resp = send_proxy_control_rpc(proxy_pipe, &ProxyControlReq::FreezeAndPrepareHandoff)?;
-    let sessions = match resp {
-        ProxyControlResp::HandoffReady { sessions } => sessions,
-        ProxyControlResp::Error(msg) => bail!("proxy handoff failed: {msg}"),
-        other => bail!("unexpected proxy handoff response: {other:?}"),
-    };
+pub fn match_proxy_sessions_to_handles(
+    sessions: &[ntcr_ipc::ProxyHandoffSession],
+    handles: &[ntcr_format::HandleRecord],
+) -> Vec<TcpReconnectDirective> {
     if sessions.is_empty() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
-
     let mut used_sessions = vec![false; sessions.len()];
     let mut directives = Vec::new();
 
-    for h in &leaf.metadata.handles {
+    for h in handles {
         if let HandleDetail::WinsockSocket {
             listening_backlog: None,
             peer_sockaddr,
@@ -797,19 +791,40 @@ fn build_proxy_tcp_reconnect_directives(
                         sessions[si].backend_peer_sockaddr[0],
                         sessions[si].backend_peer_sockaddr[1],
                     ]) == 23;
+                let target_ip = if sessions[si].handoff_ip.trim().is_empty() {
+                    None
+                } else {
+                    Some(sessions[si].handoff_ip.clone())
+                };
                 directives.push(TcpReconnectDirective {
                     socket_handle: h.handle_value,
                     action: TcpReconnectAction::ConnectToPeer {
                         target_port: sessions[si].handoff_port,
                         handshake_token: sessions[si].handshake_token,
                         is_ipv6: sess_is_v6,
+                        target_ip,
                     },
                 });
             }
         }
     }
+    directives
+}
 
-    Ok(directives)
+fn build_proxy_tcp_reconnect_directives(
+    proxy_pipe: &str,
+    leaf: &VerifiedImage,
+) -> Result<Vec<TcpReconnectDirective>> {
+    let resp = send_proxy_control_rpc(proxy_pipe, &ProxyControlReq::FreezeAndPrepareHandoff)?;
+    let sessions = match resp {
+        ProxyControlResp::HandoffReady { sessions } => sessions,
+        ProxyControlResp::Error(msg) => bail!("proxy handoff failed: {msg}"),
+        other => bail!("unexpected proxy handoff response: {other:?}"),
+    };
+    Ok(match_proxy_sessions_to_handles(
+        &sessions,
+        &leaf.metadata.handles,
+    ))
 }
 
 fn replay_console_state_local(cs: &ConsoleStateRecord) {
@@ -1018,7 +1033,7 @@ fn validate_image_compatibility(leaf: &VerifiedImage) -> Result<()> {
     Ok(())
 }
 
-fn remote_range_is_free(h_proc: HANDLE, start: u64, size: u64) -> bool {
+pub(crate) fn remote_range_is_free(h_proc: HANDLE, start: u64, size: u64) -> bool {
     if size == 0 {
         return true;
     }
@@ -1157,7 +1172,7 @@ fn child_initial_ranges_collide(child: &SuspendedChild, chain: &[SectionChainEnt
     false
 }
 
-fn open_inheritable_log(path: &Path) -> Result<AutoHandle> {
+pub(crate) fn open_inheritable_log(path: &Path) -> Result<AutoHandle> {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }

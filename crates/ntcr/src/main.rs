@@ -2,11 +2,14 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use ntcr::showcase::{format_showcase_table, run_showcase, ShowcaseSelection};
 use ntcr_engine::capture::{checkpoint_process, checkpoint_tree, predump_process};
+use ntcr_engine::migrate::{
+    migrate_process_live, run_migrate_receiver_blocking, MigrateRecvOptions, MigrateSendOptions,
+};
 use ntcr_engine::restore::{
     fork_branches_from_image, restore_from_image, restore_tree_full, BranchSpec, RestoreOptions,
 };
 use ntcr_engine::tcp_escrow::run_tcp_socket_escrow_blocking;
-use ntcr_engine::tcp_proxy::run_tcp_stream_proxy_blocking;
+use ntcr_engine::tcp_proxy::{run_tcp_stream_proxy_ext_blocking, TcpProxyOptions};
 use ntcr_engine::{launch_instrumented, locate_runtime_dll, write_receipt_atomic};
 use ntcr_format::{hex_digest, load_and_verify};
 use ntcr_guard::{
@@ -118,12 +121,64 @@ enum Commands {
         listen: String,
         #[arg(long)]
         target: String,
-        #[arg(long)]
+        #[arg(long, default_value = "")]
         ctl_pipe: String,
+        #[arg(long)]
+        ctl_tcp: Option<String>,
+        #[arg(long)]
+        ctl_token: Option<String>,
+        #[arg(long)]
+        handoff_bind: Option<String>,
+        #[arg(long)]
+        handoff_advertise: Option<String>,
     },
     Escrow {
         #[arg(long)]
         ctl_pipe: String,
+    },
+    Migrate {
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long, default_value_t = 5)]
+        max_rounds: usize,
+        #[arg(long, default_value_t = 35)]
+        interval_ms: u64,
+        #[arg(long, default_value_t = 64)]
+        cutover_pages: usize,
+        #[arg(long)]
+        tcp_proxy_ctl: Option<String>,
+        #[arg(long)]
+        tcp_proxy_token: Option<String>,
+        #[arg(long)]
+        receipt: Option<PathBuf>,
+    },
+    MigrateRecv {
+        #[arg(long)]
+        listen: String,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        exe: Option<PathBuf>,
+        #[arg(long = "module-dir")]
+        module_dirs: Vec<PathBuf>,
+        #[arg(long)]
+        rebind_listen: Option<String>,
+        #[arg(long)]
+        strict_fidelity: bool,
+        #[arg(long)]
+        virtualize_pid: bool,
+        #[arg(long)]
+        stdout_log: Option<PathBuf>,
+        #[arg(long)]
+        once: bool,
+        #[arg(long)]
+        receipt: Option<PathBuf>,
     },
     Fork {
         image: PathBuf,
@@ -409,11 +464,86 @@ fn main() -> Result<()> {
             listen,
             target,
             ctl_pipe,
+            ctl_tcp,
+            ctl_token,
+            handoff_bind,
+            handoff_advertise,
         } => {
-            run_tcp_stream_proxy_blocking(&listen, &target, &ctl_pipe)?;
+            if ctl_pipe.trim().is_empty() && ctl_tcp.is_none() {
+                anyhow::bail!("proxy requires at least one of --ctl-pipe or --ctl-tcp");
+            }
+            run_tcp_stream_proxy_ext_blocking(TcpProxyOptions {
+                listen_spec: listen,
+                target_spec: target,
+                ctl_pipe_raw: ctl_pipe,
+                ctl_tcp_spec: ctl_tcp,
+                ctl_token,
+                handoff_bind_ip: handoff_bind,
+                handoff_advertise_ip: handoff_advertise,
+            })?;
         }
         Commands::Escrow { ctl_pipe } => {
             run_tcp_socket_escrow_blocking(&ctl_pipe)?;
+        }
+        Commands::Migrate {
+            pid,
+            to,
+            token,
+            max_rounds,
+            interval_ms,
+            cutover_pages,
+            tcp_proxy_ctl,
+            tcp_proxy_token,
+            receipt,
+        } => {
+            let rec = migrate_process_live(&MigrateSendOptions {
+                pid,
+                dest_addr: to,
+                auth_token: token,
+                max_rounds,
+                interval_ms,
+                cutover_dirty_pages: cutover_pages,
+                tcp_proxy_ctl,
+                tcp_proxy_token,
+                portable_cuda_ptx: true,
+                simulate_substrate_shift_delta: None,
+                simulate_abort_before_commit: false,
+            })?;
+            emit_output(&rec, receipt.as_ref())?;
+        }
+        Commands::MigrateRecv {
+            listen,
+            token,
+            workspace,
+            exe,
+            module_dirs,
+            rebind_listen,
+            strict_fidelity,
+            virtualize_pid,
+            stdout_log,
+            once,
+            receipt,
+        } => {
+            let dll = locate_runtime_dll()?;
+            let rec = run_migrate_receiver_blocking(
+                MigrateRecvOptions {
+                    listen_addr: listen,
+                    auth_token: token,
+                    runtime_dll: dll,
+                    workspace_root: workspace,
+                    exe_override: exe,
+                    module_dirs,
+                    rebind_listen,
+                    strict_fidelity,
+                    virtualize_pid,
+                    portable_cuda_ptx: true,
+                    stdout_log: stdout_log.clone(),
+                    stderr_log: stdout_log,
+                    force_rebase_app_modules: false,
+                },
+                once,
+            )?;
+            emit_output(&rec, receipt.as_ref())?;
         }
         Commands::Fork {
             image,

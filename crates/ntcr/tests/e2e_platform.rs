@@ -3728,3 +3728,509 @@ fn core_unproxied_tcp_escrow_crash_inflight_frames_and_class61_iocp_restore() {
     let _ = send_escrow_control_rpc(&pipe_tag, &EscrowControlReq::Shutdown);
     let _ = escrow_daemon.wait();
 }
+
+#[test]
+fn core_live_migration_diskless_precopy_cross_boot_reloc_and_abort_rollback() {
+    use ntcr_engine::migrate::{
+        migrate_process_live, start_migrate_receiver_once, MigrateRecvOptions, MigrateSendOptions,
+    };
+
+    let py_exe = Path::new(r"C:\Python313\python.exe");
+    assert!(py_exe.exists());
+    let dll = runtime_dll_path();
+    let tmp = TempDir::new().unwrap();
+    let src_ws = tmp.path().join("mig_host_a_ws");
+    let dst_ws = tmp.path().join("mig_host_b_ws");
+    fs::create_dir_all(&src_ws).unwrap();
+    fs::create_dir_all(&dst_ws).unwrap();
+
+    let mut payload = vec![0u8; 24576];
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(131).wrapping_add(17)) & 0xFF) as u8;
+    }
+    fs::write(src_ws.join("dataset.bin"), &payload).unwrap();
+    fs::write(dst_ws.join("dataset.bin"), &payload).unwrap();
+
+    let script_code = [
+        "import ctypes, hashlib, json, pathlib, sqlite3, threading, time",
+        "k32 = ctypes.windll.kernel32",
+        "ntdll_base = int(k32.GetModuleHandleW('ntdll.dll'))",
+        "decoy_int = ntdll_base + 0x13579",
+        "init_pid = int(k32.GetCurrentProcessId())",
+        "arena = bytearray(16 * 1024 * 1024)",
+        "for off in range(0, len(arena), 4096):",
+        "    arena[off] = (off // 4096) & 0xFF",
+        "f = open('dataset.bin', 'rb')",
+        "head = f.read(8192)",
+        "state = {'ticks': 0, 'stop': False, 'worker_pid': 0, 'decoy': decoy_int}",
+        "def dirty_mutator():",
+        "    local_decoy = decoy_int",
+        "    while not state['stop']:",
+        "        t = state['ticks'] + 1",
+        "        for p in range(12):",
+        "            idx = ((t * 17 + p * 29) % 4096) * 4096",
+        "            arena[idx] = (arena[idx] + 1) & 0xFF",
+        "        state['ticks'] = t",
+        "        time.sleep(0.012)",
+        "    state['worker_pid'] = int(k32.GetCurrentProcessId())",
+        "    state['worker_decoy_ok'] = (local_decoy == decoy_int)",
+        "th = threading.Thread(target=dirty_mutator)",
+        "th.start()",
+        "while state['ticks'] < 3:",
+        "    time.sleep(0.01)",
+        "pathlib.Path('mig.ready').write_text(str(init_pid))",
+        "while not pathlib.Path('mig.finish').exists():",
+        "    if pathlib.Path('probe_alive.req').exists():",
+        "        pathlib.Path('probe_alive.req').unlink()",
+        "        pathlib.Path('probe_alive.tmp').write_text(f\"{int(k32.GetCurrentProcessId())}:{state['ticks']}\")",
+        "        pathlib.Path('probe_alive.tmp').replace('probe_alive.ack')",
+        "    time.sleep(0.015)",
+        "state['stop'] = True",
+        "th.join(timeout=5.0)",
+        "tail = f.read()",
+        "f.close()",
+        "joined = head + tail",
+        "out = {",
+        "    'init_pid': init_pid,",
+        "    'final_pid': int(k32.GetCurrentProcessId()),",
+        "    'worker_pid': state['worker_pid'],",
+        "    'worker_decoy_ok': state.get('worker_decoy_ok', False),",
+        "    'main_decoy_ok': (state['decoy'] == ntdll_base + 0x13579),",
+        "    'ticks': state['ticks'],",
+        "    'file_len': len(joined),",
+        "    'file_sha256': hashlib.sha256(joined).hexdigest(),",
+        "    'sqlite_ver': sqlite3.sqlite_version,",
+        "}",
+        "pathlib.Path('mig_done.tmp').write_text(json.dumps(out))",
+        "pathlib.Path('mig_done.tmp').replace('mig_done.json')",
+    ]
+    .join("\n");
+    fs::write(src_ws.join("mig_worker.py"), &script_code).unwrap();
+    fs::write(dst_ws.join("mig_worker.py"), &script_code).unwrap();
+
+    let (launch_rec, h_src) = launch_instrumented(
+        py_exe,
+        &["-u".into(), "mig_worker.py".into()],
+        Some(&src_ws),
+        &[],
+        &dll,
+        Some(windows::Win32::Foundation::HANDLE::default()),
+        None,
+    )
+    .unwrap();
+
+    let tw = Instant::now();
+    while !src_ws.join("mig.ready").exists() {
+        assert!(tw.elapsed() < Duration::from_secs(15));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let mut bad_recv_opts = MigrateRecvOptions::basic("127.0.0.1:0".into(), dll.clone());
+    bad_recv_opts.auth_token = Some("expected-secret".into());
+    bad_recv_opts.workspace_root = Some(dst_ws.clone());
+    let (bad_addr, bad_join) = start_migrate_receiver_once(bad_recv_opts).unwrap();
+    let mut bad_send_opts = MigrateSendOptions::basic(launch_rec.pid, bad_addr.to_string());
+    bad_send_opts.auth_token = Some("wrong-secret".into());
+    let auth_err = migrate_process_live(&bad_send_opts).unwrap_err();
+    assert!(format!("{auth_err:#}").contains("rejected"));
+    let _ = bad_join.join().unwrap();
+
+    let mut abort_recv_opts = MigrateRecvOptions::basic("127.0.0.1:0".into(), dll.clone());
+    abort_recv_opts.auth_token = Some("mig-secret-01".into());
+    abort_recv_opts.workspace_root = Some(dst_ws.clone());
+    abort_recv_opts.force_rebase_app_modules = true;
+    let (abort_addr, abort_join) = start_migrate_receiver_once(abort_recv_opts).unwrap();
+
+    let mut abort_send_opts = MigrateSendOptions::basic(launch_rec.pid, abort_addr.to_string());
+    abort_send_opts.auth_token = Some("mig-secret-01".into());
+    abort_send_opts.max_rounds = 2;
+    abort_send_opts.simulate_abort_before_commit = true;
+    let abort_rec = migrate_process_live(&abort_send_opts).unwrap();
+    assert!(!abort_rec.committed && abort_rec.aborted_cleanly);
+    let abort_recv_rec = abort_join.join().unwrap().unwrap();
+    assert!(!abort_recv_rec.committed);
+
+    fs::write(src_ws.join("probe_alive.req"), b"1").unwrap();
+    let tp = Instant::now();
+    while !src_ws.join("probe_alive.ack").exists() {
+        assert!(
+            tp.elapsed() < Duration::from_secs(5),
+            "source process must continue running undisturbed after pre-commit abort"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ack_txt = fs::read_to_string(src_ws.join("probe_alive.ack")).unwrap();
+    assert!(ack_txt.starts_with(&format!("{}:", launch_rec.pid)));
+
+    let mut recv_opts = MigrateRecvOptions::basic("127.0.0.1:0".into(), dll.clone());
+    recv_opts.auth_token = Some("mig-secret-01".into());
+    recv_opts.workspace_root = Some(dst_ws.clone());
+    recv_opts.strict_fidelity = true;
+    recv_opts.force_rebase_app_modules = true;
+    recv_opts.stdout_log = Some(tmp.path().join("mig_dst.log"));
+    recv_opts.stderr_log = recv_opts.stdout_log.clone();
+    let (recv_addr, recv_join) = start_migrate_receiver_once(recv_opts).unwrap();
+
+    let mut send_opts = MigrateSendOptions::basic(launch_rec.pid, recv_addr.to_string());
+    send_opts.auth_token = Some("mig-secret-01".into());
+    send_opts.max_rounds = 3;
+    send_opts.interval_ms = 30;
+    send_opts.cutover_dirty_pages = 4;
+    send_opts.simulate_substrate_shift_delta = Some(0x0000_0001_2000_0000);
+    let send_rec = migrate_process_live(&send_opts).unwrap();
+    let recv_rec = recv_join.join().unwrap().unwrap();
+
+    assert!(send_rec.committed && !send_rec.aborted_cleanly);
+    assert!(recv_rec.committed);
+    let dest_pid = send_rec.dest_pid.unwrap();
+    assert_eq!(dest_pid, recv_rec.restored_pid);
+    assert_ne!(dest_pid, launch_rec.pid);
+    assert!(send_rec.precopy_rounds >= 1);
+    assert!(send_rec.round0_cow_bytes >= 16 * 1024 * 1024);
+    assert!(
+        send_rec.relocation_summary.substrate_modules_shifted > 0,
+        "expected shifted substrate modules under synthetic cross-boot delta"
+    );
+    assert!(
+        send_rec.relocation_summary.substrate_rip_relocated
+            + send_rec.relocation_summary.substrate_return_slots_relocated
+            > 0,
+        "expected .pdata unwinder to relocate shifted substrate RIP/return slots"
+    );
+
+    let disk_ckpt_files: usize = WalkDir::new(tmp.path())
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.path()
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|ext| ext == "ntcr" || ext == "ckpt")
+                .unwrap_or(false)
+        })
+        .count();
+    assert_eq!(disk_ckpt_files, 0, "live migration must write zero .ntcr/.ckpt files");
+
+    unsafe {
+        let w_src = WaitForSingleObject(h_src, 3_000);
+        assert_eq!(w_src, WAIT_OBJECT_0, "retired source PID must be terminated");
+        let _ = CloseHandle(h_src);
+    }
+
+    fs::write(dst_ws.join("mig.finish"), b"1").unwrap();
+    let td = Instant::now();
+    let done_val: Value = loop {
+        if let Ok(txt) = fs::read_to_string(dst_ws.join("mig_done.json")) {
+            if !txt.trim().is_empty() {
+                if let Ok(v) = serde_json::from_str(&txt) {
+                    break v;
+                }
+            }
+        }
+        assert!(
+            td.elapsed() < Duration::from_secs(15),
+            "migrated destination process did not produce mig_done.json; log={}",
+            fs::read_to_string(tmp.path().join("mig_dst.log")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(done_val["init_pid"].as_u64(), Some(launch_rec.pid as u64));
+    assert_eq!(done_val["final_pid"].as_u64(), Some(dest_pid as u64));
+    assert_eq!(done_val["worker_pid"].as_u64(), Some(dest_pid as u64));
+    assert_eq!(done_val["worker_decoy_ok"].as_bool(), Some(true));
+    assert_eq!(done_val["main_decoy_ok"].as_bool(), Some(true));
+    assert_eq!(done_val["file_len"].as_u64(), Some(payload.len() as u64));
+}
+
+#[test]
+fn core_live_migration_continuous_tcp_session_over_network_proxy_ctl() {
+    use ntcr_engine::migrate::{
+        migrate_process_live, start_migrate_receiver_once, MigrateRecvOptions, MigrateSendOptions,
+    };
+    use ntcr_engine::tcp_proxy::{start_tcp_stream_proxy_ext, TcpProxyOptions};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+
+    let py_exe = Path::new(r"C:\Python313\python.exe");
+    assert!(py_exe.exists());
+    let dll = runtime_dll_path();
+    let tmp = TempDir::new().unwrap();
+    let host_a_ws = tmp.path().join("tcp_mig_host_a");
+    let host_b_ws = tmp.path().join("tcp_mig_host_b");
+    fs::create_dir_all(&host_a_ws).unwrap();
+    fs::create_dir_all(&host_b_ws).unwrap();
+
+    let probe_ls = TcpListener::bind("127.0.0.1:0").unwrap();
+    let srv_port = probe_ls.local_addr().unwrap().port();
+    drop(probe_ls);
+
+    let srv_code = format!(
+        "{}",
+        [
+            "import ctypes, hashlib, json, pathlib, socket, threading",
+            "k32 = ctypes.windll.kernel32",
+            "ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
+            "ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)",
+            &format!("ls.bind(('127.0.0.1', {srv_port}))"),
+            "ls.listen(16)",
+            "pathlib.Path('srv.ready').write_text(str(int(k32.GetCurrentProcessId())))",
+            "def handle_conn(conn, cid):",
+            "    acc = hashlib.blake2b(digest_size=16)",
+            "    buf = b''",
+            "    try:",
+            "        while True:",
+            "            chunk = conn.recv(4096)",
+            "            if not chunk:",
+            "                break",
+            "            buf += chunk",
+            "            while b'\\n' in buf:",
+            "                line, buf = buf.split(b'\\n', 1)",
+            "                msg = line.decode('utf-8').strip()",
+            "                if not msg:",
+            "                    continue",
+            "                acc.update(msg.encode('utf-8'))",
+            "                reply = json.dumps({'cid': cid, 'echo': msg, 'pid': int(k32.GetCurrentProcessId()), 'digest': acc.hexdigest()}) + '\\n'",
+            "                conn.sendall(reply.encode('utf-8'))",
+            "    finally:",
+            "        conn.close()",
+            "next_cid = 1",
+            "while True:",
+            "    c, _ = ls.accept()",
+            "    c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)",
+            "    th = threading.Thread(target=handle_conn, args=(c, next_cid), daemon=True)",
+            "    next_cid += 1",
+            "    th.start()",
+        ]
+        .join("\n")
+    );
+    fs::write(host_a_ws.join("tcp_srv.py"), &srv_code).unwrap();
+    fs::write(host_b_ws.join("tcp_srv.py"), &srv_code).unwrap();
+
+    let (launch_rec, h_src) = launch_instrumented(
+        py_exe,
+        &["-u".into(), "tcp_srv.py".into()],
+        Some(&host_a_ws),
+        &[],
+        &dll,
+        Some(windows::Win32::Foundation::HANDLE::default()),
+        None,
+    )
+    .unwrap();
+
+    let tw = Instant::now();
+    while !host_a_ws.join("srv.ready").exists() {
+        assert!(tw.elapsed() < Duration::from_secs(15));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut proxy = start_tcp_stream_proxy_ext(TcpProxyOptions {
+        listen_spec: "127.0.0.1:0".into(),
+        target_spec: format!("127.0.0.1:{srv_port}"),
+        ctl_pipe_raw: String::new(),
+        ctl_tcp_spec: Some("127.0.0.1:0".into()),
+        ctl_token: Some("proxy-net-tok-99".into()),
+        handoff_bind_ip: Some("127.0.0.1".into()),
+        handoff_advertise_ip: Some("127.0.0.1".into()),
+    })
+    .unwrap();
+    let proxy_listen = proxy.listen_addr;
+    let proxy_ctl_tcp = proxy.ctl_tcp_addr.unwrap().to_string();
+
+    let client = TcpStream::connect_timeout(&proxy_listen, Duration::from_secs(5)).unwrap();
+    client.set_nodelay(true).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let client_local = client.local_addr().unwrap();
+
+    let client_thread = std::thread::spawn(move || -> Vec<(usize, u32, String)> {
+        let mut writer = client.try_clone().unwrap();
+        let mut reader = BufReader::new(client);
+        let mut log = Vec::with_capacity(28);
+        for seq in 1..=28usize {
+            let msg = format!("FRAME_{seq:04}");
+            writer.write_all(format!("{msg}\n").as_bytes()).unwrap();
+            writer.flush().unwrap();
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "unexpected EOF on live client stream at seq={seq}");
+            let v: Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(v["echo"].as_str(), Some(msg.as_str()));
+            assert_eq!(v["cid"].as_u64(), Some(1));
+            log.push((
+                seq,
+                v["pid"].as_u64().unwrap() as u32,
+                v["digest"].as_str().unwrap().to_string(),
+            ));
+            std::thread::sleep(Duration::from_millis(18));
+        }
+        assert_eq!(writer.local_addr().unwrap(), client_local);
+        log
+    });
+
+    std::thread::sleep(Duration::from_millis(90));
+
+    let mut recv_opts = MigrateRecvOptions::basic("127.0.0.1:0".into(), dll.clone());
+    recv_opts.auth_token = Some("tcp-mig-auth".into());
+    recv_opts.workspace_root = Some(host_b_ws.clone());
+    recv_opts.rebind_listen = Some("127.0.0.1:0".into());
+    recv_opts.strict_fidelity = true;
+    let (recv_addr, recv_join) = start_migrate_receiver_once(recv_opts).unwrap();
+
+    let mut send_opts = MigrateSendOptions::basic(launch_rec.pid, recv_addr.to_string());
+    send_opts.auth_token = Some("tcp-mig-auth".into());
+    send_opts.max_rounds = 2;
+    send_opts.interval_ms = 20;
+    send_opts.tcp_proxy_ctl = Some(proxy_ctl_tcp);
+    send_opts.tcp_proxy_token = Some("proxy-net-tok-99".into());
+
+    let send_rec = migrate_process_live(&send_opts).unwrap();
+    let recv_rec = recv_join.join().unwrap().unwrap();
+    assert!(send_rec.committed && recv_rec.committed);
+    let dest_pid = send_rec.dest_pid.unwrap();
+    assert_ne!(dest_pid, launch_rec.pid);
+    assert_eq!(send_rec.proxy_sessions_handed_off, 1);
+    let new_lport = send_rec.dest_new_listen_port.unwrap();
+    assert_ne!(new_lport, srv_port);
+    assert_eq!(proxy.current_target_addr().port(), new_lport);
+
+    let stream_log = client_thread.join().unwrap();
+    assert_eq!(stream_log.len(), 28);
+    assert_eq!(stream_log.first().unwrap().1, launch_rec.pid);
+    assert_eq!(stream_log.last().unwrap().1, dest_pid);
+    for (idx, &(seq, pid, _)) in stream_log.iter().enumerate() {
+        assert_eq!(seq, idx + 1);
+        assert!(pid == launch_rec.pid || pid == dest_pid);
+    }
+
+    let mut fresh_client =
+        TcpStream::connect_timeout(&proxy_listen, Duration::from_secs(5)).unwrap();
+    fresh_client.set_nodelay(true).unwrap();
+    fresh_client.write_all(b"POST_MIG_NEW_CLIENT\n").unwrap();
+    let mut fresh_reader = BufReader::new(fresh_client);
+    let mut fline = String::new();
+    fresh_reader.read_line(&mut fline).unwrap();
+    let fv: Value = serde_json::from_str(fline.trim()).unwrap();
+    assert_eq!(fv["pid"].as_u64(), Some(dest_pid as u64));
+
+    proxy.shutdown();
+    unsafe {
+        let _ = CloseHandle(h_src);
+        let h_dst = windows::Win32::System::Threading::OpenProcess(
+            windows::Win32::System::Threading::PROCESS_TERMINATE
+                | windows::Win32::System::Threading::PROCESS_SYNCHRONIZE,
+            false,
+            dest_pid,
+        )
+        .unwrap();
+        let _ = TerminateProcess(h_dst, 0);
+        let _ = WaitForSingleObject(h_dst, 5_000);
+        let _ = CloseHandle(h_dst);
+    }
+}
+
+#[test]
+fn core_live_migration_cuda_ptx_round0_sealed_weights_and_cutover_delta() {
+    use ntcr_engine::migrate::{
+        migrate_process_live, start_migrate_receiver_once, MigrateRecvOptions, MigrateSendOptions,
+    };
+
+    let dll = runtime_dll_path();
+    let cuda_exe = workload_bin("wincr-cuda-rollout");
+    let tmp = TempDir::new().unwrap();
+    let gpu_host_a = tmp.path().join("cuda_mig_host_a");
+    let gpu_host_b = tmp.path().join("cuda_mig_host_b");
+    fs::create_dir_all(&gpu_host_a).unwrap();
+    fs::create_dir_all(&gpu_host_b).unwrap();
+
+    let (launch_rec, h_src) = launch_instrumented(
+        &cuda_exe,
+        &[".".into(), "--mode".into(), "fork".into()],
+        Some(&gpu_host_a),
+        &[("NTCR_CUDA_WEIGHT_MIB".into(), "64".into())],
+        &dll,
+        Some(windows::Win32::Foundation::HANDLE::default()),
+        None,
+    )
+    .unwrap();
+
+    let tw = Instant::now();
+    while !gpu_host_a.join("warm.ready").exists() {
+        assert!(tw.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut recv_opts = MigrateRecvOptions::basic("127.0.0.1:0".into(), dll.clone());
+    recv_opts.auth_token = Some("cuda-mig-tok".into());
+    recv_opts.workspace_root = Some(gpu_host_b.clone());
+    recv_opts.strict_fidelity = true;
+    recv_opts.portable_cuda_ptx = true;
+    recv_opts.stdout_log = Some(tmp.path().join("cuda_mig_dst.log"));
+    recv_opts.stderr_log = recv_opts.stdout_log.clone();
+    let (recv_addr, recv_join) = start_migrate_receiver_once(recv_opts).unwrap();
+
+    let mut send_opts = MigrateSendOptions::basic(launch_rec.pid, recv_addr.to_string());
+    send_opts.auth_token = Some("cuda-mig-tok".into());
+    send_opts.max_rounds = 2;
+    send_opts.interval_ms = 20;
+    send_opts.portable_cuda_ptx = true;
+
+    let send_rec = migrate_process_live(&send_opts).unwrap();
+    let recv_rec = recv_join.join().unwrap().unwrap();
+
+    assert!(send_rec.committed && recv_rec.committed && recv_rec.cuda_gpu_restored);
+    let dest_pid = send_rec.dest_pid.unwrap();
+    assert_ne!(dest_pid, launch_rec.pid);
+    assert_eq!(send_rec.round0_sealed_gpu_bytes, 64 * 1024 * 1024);
+    assert_eq!(recv_rec.sealed_gpu_bytes_preloaded, 64 * 1024 * 1024);
+    assert_eq!(send_rec.gpu_immutable_skipped_bytes, 64 * 1024 * 1024);
+    assert!(
+        send_rec.cutover_gpu_dtoh_bytes < 24 * 1024 * 1024,
+        "cutover GPU transfer must skip pre-streamed 64 MiB sealed weights (got {} bytes)",
+        send_rec.cutover_gpu_dtoh_bytes
+    );
+
+    unsafe {
+        let w_src = WaitForSingleObject(h_src, 3_000);
+        assert_eq!(w_src, WAIT_OBJECT_0, "retired CUDA source PID must be terminated");
+        let _ = CloseHandle(h_src);
+    }
+
+    let disk_ckpt_files: usize = WalkDir::new(tmp.path())
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.path()
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|ext| ext == "ntcr" || ext == "ckpt")
+                .unwrap_or(false)
+        })
+        .count();
+    assert_eq!(disk_ckpt_files, 0, "CUDA live migration must write zero .ntcr/.ckpt files");
+
+    fs::write(gpu_host_b.join("branch.go"), b"1").unwrap();
+    let done_file = gpu_host_b.join("rollout_done.json");
+    let td = Instant::now();
+    let done_v: Value = loop {
+        if let Ok(txt) = fs::read_to_string(&done_file) {
+            if !txt.trim().is_empty() {
+                if let Ok(v) = serde_json::from_str(&txt) {
+                    break v;
+                }
+            }
+        }
+        assert!(
+            td.elapsed() < Duration::from_secs(20),
+            "migrated CUDA destination PID did not produce rollout_done.json; log={}",
+            fs::read_to_string(tmp.path().join("cuda_mig_dst.log")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(done_v["initial_pid"].as_u64(), Some(launch_rec.pid as u64));
+    assert_eq!(done_v["final_pid"].as_u64(), Some(dest_pid as u64));
+    assert_eq!(done_v["step_count"].as_u64(), Some(5));
+    assert_eq!(done_v["max_ulp"].as_u64(), Some(0));
+    assert_eq!(done_v["post_seal_write_rejected"].as_bool(), Some(true));
+    assert_eq!(done_v["cpu_ref_match"].as_bool(), Some(true));
+}

@@ -72,6 +72,9 @@ struct ProxySessionState {
     id: u64,
     backend: Option<TcpStream>,
     prev_backend: Option<TcpStream>,
+    pending_backend: Option<TcpStream>,
+    pending_local_sockaddr: Option<Vec<u8>>,
+    two_phase_cutover: bool,
     handoff_gen: u64,
     backend_local_sockaddr: Vec<u8>,
     pending_to_backend: VecDeque<u8>,
@@ -79,20 +82,49 @@ struct ProxySessionState {
     alive: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct TcpProxyOptions {
+    pub listen_spec: String,
+    pub target_spec: String,
+    pub ctl_pipe_raw: String,
+    pub ctl_tcp_spec: Option<String>,
+    pub ctl_token: Option<String>,
+    pub handoff_bind_ip: Option<String>,
+    pub handoff_advertise_ip: Option<String>,
+}
+
 pub struct RunningTcpProxy {
     pub listen_addr: SocketAddr,
     pub target_addr: SocketAddr,
     pub ctl_pipe_name: String,
+    pub ctl_tcp_addr: Option<SocketAddr>,
+    target_addr_live: Arc<Mutex<SocketAddr>>,
     stop_flag: Arc<AtomicBool>,
     accept_join: Option<std::thread::JoinHandle<()>>,
     ctl_join: Option<std::thread::JoinHandle<()>>,
+    ctl_tcp_join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl RunningTcpProxy {
+    pub fn current_target_addr(&self) -> SocketAddr {
+        self.target_addr_live
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(self.target_addr)
+    }
+
     pub fn shutdown(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
-        let _ = send_proxy_control_rpc(&self.ctl_pipe_name, &ProxyControlReq::Shutdown);
+        if !self.ctl_pipe_name.is_empty() {
+            let _ = send_proxy_control_rpc(&self.ctl_pipe_name, &ProxyControlReq::Shutdown);
+        }
+        if let Some(taddr) = self.ctl_tcp_addr {
+            let _ = TcpStream::connect_timeout(&taddr, Duration::from_millis(50));
+        }
         let _ = TcpStream::connect_timeout(&self.listen_addr, Duration::from_millis(50));
+        if let Some(j) = self.ctl_tcp_join.take() {
+            let _ = j.join();
+        }
         if let Some(j) = self.ctl_join.take() {
             let _ = j.join();
         }
@@ -116,39 +148,59 @@ pub fn normalize_pipe_name(raw: &str) -> String {
     }
 }
 
+fn parse_socket_spec(spec: &str) -> Result<SocketAddr> {
+    if let Ok(port) = spec.parse::<u16>() {
+        Ok(SocketAddr::from(([127, 0, 0, 1], port)))
+    } else {
+        spec.parse()
+            .with_context(|| format!("parsing socket address '{spec}'"))
+    }
+}
+
 pub fn start_tcp_stream_proxy(
     listen_spec: &str,
     target_spec: &str,
     ctl_pipe_raw: &str,
 ) -> Result<RunningTcpProxy> {
-    let listen_addr: SocketAddr = if let Ok(port) = listen_spec.parse::<u16>() {
-        SocketAddr::from(([127, 0, 0, 1], port))
-    } else {
-        listen_spec
-            .parse()
-            .with_context(|| format!("parsing listen address '{listen_spec}'"))?
-    };
-    let target_addr: SocketAddr = if let Ok(port) = target_spec.parse::<u16>() {
-        SocketAddr::from(([127, 0, 0, 1], port))
-    } else {
-        target_spec
-            .parse()
-            .with_context(|| format!("parsing target address '{target_spec}'"))?
-    };
+    start_tcp_stream_proxy_ext(TcpProxyOptions {
+        listen_spec: listen_spec.to_string(),
+        target_spec: target_spec.to_string(),
+        ctl_pipe_raw: ctl_pipe_raw.to_string(),
+        ctl_tcp_spec: None,
+        ctl_token: None,
+        handoff_bind_ip: None,
+        handoff_advertise_ip: None,
+    })
+}
+
+pub fn start_tcp_stream_proxy_ext(opts: TcpProxyOptions) -> Result<RunningTcpProxy> {
+    let listen_addr = parse_socket_spec(&opts.listen_spec)?;
+    let initial_target = parse_socket_spec(&opts.target_spec)?;
+    let target_addr_live = Arc::new(Mutex::new(initial_target));
 
     let listener = TcpListener::bind(listen_addr)
         .with_context(|| format!("binding proxy listener on {listen_addr}"))?;
     let bound_listen = listener.local_addr()?;
     listener.set_nonblocking(true)?;
 
-    let ctl_pipe_name = normalize_pipe_name(ctl_pipe_raw);
+    let ctl_pipe_name = if opts.ctl_pipe_raw.trim().is_empty() {
+        String::new()
+    } else {
+        normalize_pipe_name(&opts.ctl_pipe_raw)
+    };
     let stop_flag = Arc::new(AtomicBool::new(false));
     let sessions: Arc<Mutex<Vec<Arc<Mutex<ProxySessionState>>>>> =
         Arc::new(Mutex::new(Vec::new()));
-    let ctl_ready = Arc::new(AtomicBool::new(false));
+    let ctl_ready = Arc::new(AtomicBool::new(ctl_pipe_name.is_empty()));
+
+    let handoff_cfg = Arc::new((
+        opts.handoff_bind_ip.clone(),
+        opts.handoff_advertise_ip.clone(),
+    ));
 
     let sessions_accept = Arc::clone(&sessions);
     let stop_accept = Arc::clone(&stop_flag);
+    let target_for_accept = Arc::clone(&target_addr_live);
     let accept_join = std::thread::spawn(move || {
         let mut next_id = 1u64;
         while !stop_accept.load(Ordering::Acquire) {
@@ -159,7 +211,12 @@ pub fn start_tcp_stream_proxy(
                     }
                     let _ = client.set_nodelay(true);
                     let _ = client.set_nonblocking(true);
-                    let backend_opt = TcpStream::connect_timeout(&target_addr, Duration::from_secs(3)).ok();
+                    let cur_target = target_for_accept
+                        .lock()
+                        .map(|g| *g)
+                        .unwrap_or(initial_target);
+                    let backend_opt =
+                        TcpStream::connect_timeout(&cur_target, Duration::from_secs(3)).ok();
                     let mut local_sa = Vec::new();
                     if let Some(ref b) = backend_opt {
                         let _ = b.set_nodelay(true);
@@ -174,6 +231,9 @@ pub fn start_tcp_stream_proxy(
                         id: sid,
                         backend: backend_opt,
                         prev_backend: None,
+                        pending_backend: None,
+                        pending_local_sockaddr: None,
+                        two_phase_cutover: false,
                         handoff_gen: 0,
                         backend_local_sockaddr: local_sa,
                         pending_to_backend: VecDeque::new(),
@@ -199,13 +259,45 @@ pub fn start_tcp_stream_proxy(
         }
     });
 
-    let sessions_ctl = Arc::clone(&sessions);
-    let stop_ctl = Arc::clone(&stop_flag);
-    let ready_ctl = Arc::clone(&ctl_ready);
-    let pipe_for_thread = ctl_pipe_name.clone();
-    let ctl_join = std::thread::spawn(move || unsafe {
-        run_proxy_control_pipe(&pipe_for_thread, sessions_ctl, stop_ctl, ready_ctl);
-    });
+    let ctl_join = if !ctl_pipe_name.is_empty() {
+        let sessions_ctl = Arc::clone(&sessions);
+        let stop_ctl = Arc::clone(&stop_flag);
+        let ready_ctl = Arc::clone(&ctl_ready);
+        let pipe_for_thread = ctl_pipe_name.clone();
+        let target_ctl = Arc::clone(&target_addr_live);
+        let hcfg_ctl = Arc::clone(&handoff_cfg);
+        Some(std::thread::spawn(move || unsafe {
+            run_proxy_control_pipe(
+                &pipe_for_thread,
+                sessions_ctl,
+                target_ctl,
+                hcfg_ctl,
+                stop_ctl,
+                ready_ctl,
+            );
+        }))
+    } else {
+        None
+    };
+
+    let (ctl_tcp_addr, ctl_tcp_join) = if let Some(ref tcp_spec) = opts.ctl_tcp_spec {
+        let bind_sa = parse_socket_spec(tcp_spec)?;
+        let ctl_listener = TcpListener::bind(bind_sa)
+            .with_context(|| format!("binding proxy TCP control plane on {bind_sa}"))?;
+        let bound_ctl = ctl_listener.local_addr()?;
+        ctl_listener.set_nonblocking(true)?;
+        let sessions_t = Arc::clone(&sessions);
+        let stop_t = Arc::clone(&stop_flag);
+        let target_t = Arc::clone(&target_addr_live);
+        let hcfg_t = Arc::clone(&handoff_cfg);
+        let tok_t = opts.ctl_token.clone();
+        let j = std::thread::spawn(move || {
+            run_proxy_control_tcp(ctl_listener, tok_t, sessions_t, target_t, hcfg_t, stop_t);
+        });
+        (Some(bound_ctl), Some(j))
+    } else {
+        (None, None)
+    };
 
     for _ in 0..500 {
         if ctl_ready.load(Ordering::Acquire) {
@@ -216,11 +308,14 @@ pub fn start_tcp_stream_proxy(
 
     Ok(RunningTcpProxy {
         listen_addr: bound_listen,
-        target_addr,
+        target_addr: initial_target,
         ctl_pipe_name,
+        ctl_tcp_addr,
+        target_addr_live,
         stop_flag,
         accept_join: Some(accept_join),
-        ctl_join: Some(ctl_join),
+        ctl_join,
+        ctl_tcp_join,
     })
 }
 
@@ -229,7 +324,19 @@ pub fn run_tcp_stream_proxy_blocking(
     target_spec: &str,
     ctl_pipe_raw: &str,
 ) -> Result<()> {
-    let mut proxy = start_tcp_stream_proxy(listen_spec, target_spec, ctl_pipe_raw)?;
+    run_tcp_stream_proxy_ext_blocking(TcpProxyOptions {
+        listen_spec: listen_spec.to_string(),
+        target_spec: target_spec.to_string(),
+        ctl_pipe_raw: ctl_pipe_raw.to_string(),
+        ctl_tcp_spec: None,
+        ctl_token: None,
+        handoff_bind_ip: None,
+        handoff_advertise_ip: None,
+    })
+}
+
+pub fn run_tcp_stream_proxy_ext_blocking(opts: TcpProxyOptions) -> Result<()> {
+    let mut proxy = start_tcp_stream_proxy_ext(opts)?;
     while !proxy.stop_flag.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -350,6 +457,16 @@ fn run_single_session_loop(
                 if drop_backend {
                     st.backend = None;
                 }
+            } else if st.two_phase_cutover {
+                if let Some(ref mut prev_b) = st.prev_backend {
+                    match prev_b.read(&mut bbuf) {
+                        Ok(n) if n > 0 => {
+                            did_io = true;
+                            to_client.extend_from_slice(&bbuf[..n]);
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
 
@@ -358,6 +475,7 @@ fn run_single_session_loop(
                 st.alive = false;
                 st.backend = None;
                 st.prev_backend = None;
+                st.pending_backend = None;
             }
             break;
         }
@@ -371,11 +489,14 @@ fn run_single_session_loop(
         st.alive = false;
         st.backend = None;
         st.prev_backend = None;
+        st.pending_backend = None;
     }
 }
 
 fn prepare_handoff_sessions(
     sessions: &Arc<Mutex<Vec<Arc<Mutex<ProxySessionState>>>>>,
+    handoff_cfg: &(Option<String>, Option<String>),
+    two_phase: bool,
 ) -> Result<Vec<ProxyHandoffSession>> {
     let active_list: Vec<Arc<Mutex<ProxySessionState>>> = {
         let mut guard = sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -392,18 +513,47 @@ fn prepare_handoff_sessions(
         st.handoff_gen = st.handoff_gen.wrapping_add(1);
         let expected_gen = st.handoff_gen;
         st.frozen = true;
+        st.two_phase_cutover = two_phase;
+        st.pending_backend = None;
+        st.pending_local_sockaddr = None;
         if st.backend.is_some() {
             st.prev_backend = st.backend.take();
         }
         let is_v6 = st.backend_local_sockaddr.len() >= 28
             && u16::from_le_bytes([st.backend_local_sockaddr[0], st.backend_local_sockaddr[1]])
                 == 23;
-        let handoff_listener = if is_v6 {
-            TcpListener::bind("[::1]:0")?
+        let bind_spec = if let Some(ref bip) = handoff_cfg.0 {
+            format!("{bip}:0")
+        } else if is_v6 {
+            "[::1]:0".to_string()
         } else {
-            TcpListener::bind("127.0.0.1:0")?
+            "127.0.0.1:0".to_string()
         };
-        let handoff_port = handoff_listener.local_addr()?.port();
+        let handoff_listener = TcpListener::bind(&bind_spec)
+            .or_else(|_| {
+                if is_v6 {
+                    TcpListener::bind("[::1]:0")
+                } else {
+                    TcpListener::bind("127.0.0.1:0")
+                }
+            })?;
+        let bound_handoff = handoff_listener.local_addr()?;
+        let handoff_port = bound_handoff.port();
+        let advertised_ip = handoff_cfg
+            .1
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if bound_handoff.ip().is_unspecified() {
+                    if is_v6 {
+                        "::1".to_string()
+                    } else {
+                        "127.0.0.1".to_string()
+                    }
+                } else {
+                    bound_handoff.ip().to_string()
+                }
+            });
         handoff_listener.set_nonblocking(true)?;
         let token = generate_handshake_token(st.id);
         let peer_sa = st.backend_local_sockaddr.clone();
@@ -412,7 +562,7 @@ fn prepare_handoff_sessions(
 
         let sess_for_handoff = Arc::clone(&sess_arc);
         std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(20);
             while Instant::now() < deadline {
                 let cancelled = sess_for_handoff
                     .lock()
@@ -429,17 +579,24 @@ fn prepare_handoff_sessions(
                         if new_backend.read_exact(&mut tok_buf).is_ok() && tok_buf == token {
                             let _ = new_backend.set_nodelay(true);
                             let _ = new_backend.set_nonblocking(true);
-                            let new_peer_sa = if let Ok(la) = new_backend.local_addr() {
+                            let new_peer_sa = if remote_addr.ip().is_loopback() {
+                                encode_sockaddr_bytes(remote_addr)
+                            } else if let Ok(la) = new_backend.local_addr() {
                                 encode_sockaddr_bytes(la)
                             } else {
                                 encode_sockaddr_bytes(remote_addr)
                             };
                             if let Ok(mut guard) = sess_for_handoff.lock() {
                                 if guard.handoff_gen == expected_gen {
-                                    guard.prev_backend = None;
-                                    guard.backend_local_sockaddr = new_peer_sa;
-                                    guard.backend = Some(new_backend);
-                                    guard.frozen = false;
+                                    if guard.two_phase_cutover {
+                                        guard.pending_local_sockaddr = Some(new_peer_sa);
+                                        guard.pending_backend = Some(new_backend);
+                                    } else {
+                                        guard.prev_backend = None;
+                                        guard.backend_local_sockaddr = new_peer_sa;
+                                        guard.backend = Some(new_backend);
+                                        guard.frozen = false;
+                                    }
                                 }
                             }
                             return;
@@ -452,7 +609,7 @@ fn prepare_handoff_sessions(
                 }
             }
             if let Ok(mut guard) = sess_for_handoff.lock() {
-                if guard.handoff_gen == expected_gen {
+                if guard.handoff_gen == expected_gen && !guard.two_phase_cutover {
                     guard.prev_backend = None;
                     guard.frozen = false;
                 }
@@ -462,6 +619,7 @@ fn prepare_handoff_sessions(
         out.push(ProxyHandoffSession {
             backend_peer_sockaddr: peer_sa,
             handoff_port,
+            handoff_ip: advertised_ip,
             handshake_token: token,
             buffered_client_bytes: buffered,
         });
@@ -469,9 +627,187 @@ fn prepare_handoff_sessions(
     Ok(out)
 }
 
+fn dispatch_proxy_control_req(
+    req: ProxyControlReq,
+    sessions: &Arc<Mutex<Vec<Arc<Mutex<ProxySessionState>>>>>,
+    target_addr_live: &Arc<Mutex<SocketAddr>>,
+    handoff_cfg: &(Option<String>, Option<String>),
+    stop_flag: &Arc<AtomicBool>,
+) -> ProxyControlResp {
+    match req {
+        ProxyControlReq::Status => {
+            let mut active = 0usize;
+            let mut any_frozen = false;
+            if let Ok(mut list) = sessions.lock() {
+                list.retain(|s| s.lock().map(|g| g.alive).unwrap_or(false));
+                active = list.len();
+                for s in list.iter() {
+                    if let Ok(g) = s.lock() {
+                        if g.frozen {
+                            any_frozen = true;
+                        }
+                    }
+                }
+            }
+            ProxyControlResp::Status {
+                active_sessions: active,
+                frozen: any_frozen,
+            }
+        }
+        ProxyControlReq::FreezeAndPrepareHandoff => {
+            match prepare_handoff_sessions(sessions, handoff_cfg, false) {
+                Ok(list) => ProxyControlResp::HandoffReady { sessions: list },
+                Err(e) => ProxyControlResp::Error(e.to_string()),
+            }
+        }
+        ProxyControlReq::PrepareMigrationCutover => {
+            match prepare_handoff_sessions(sessions, handoff_cfg, true) {
+                Ok(list) => ProxyControlResp::HandoffReady { sessions: list },
+                Err(e) => ProxyControlResp::Error(e.to_string()),
+            }
+        }
+        ProxyControlReq::DrainPrevBackendTx => {
+            std::thread::sleep(Duration::from_millis(8));
+            ProxyControlResp::Ack
+        }
+        ProxyControlReq::CommitMigrationCutover { new_target } => {
+            let parsed_target = match new_target {
+                Some(ref spec) if !spec.trim().is_empty() => match parse_socket_spec(spec) {
+                    Ok(sa) => Some(sa),
+                    Err(e) => return ProxyControlResp::Error(e.to_string()),
+                },
+                _ => None,
+            };
+            if let Ok(mut list) = sessions.lock() {
+                list.retain(|s| s.lock().map(|g| g.alive).unwrap_or(false));
+                for s in list.iter() {
+                    if let Ok(g) = s.lock() {
+                        if g.alive && g.two_phase_cutover && g.pending_backend.is_none() {
+                            return ProxyControlResp::Error(
+                                "migration commit rejected: active session missing authenticated candidate backend"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                for s in list.iter() {
+                    if let Ok(mut g) = s.lock() {
+                        if g.two_phase_cutover {
+                            if let Some(nb) = g.pending_backend.take() {
+                                g.backend = Some(nb);
+                            }
+                            if let Some(nsa) = g.pending_local_sockaddr.take() {
+                                g.backend_local_sockaddr = nsa;
+                            }
+                            g.prev_backend = None;
+                            g.two_phase_cutover = false;
+                            g.frozen = false;
+                        }
+                    }
+                }
+            }
+            if let Some(sa) = parsed_target {
+                if let Ok(mut tgt) = target_addr_live.lock() {
+                    *tgt = sa;
+                }
+            }
+            ProxyControlResp::Ack
+        }
+        ProxyControlReq::AbortHandoff => {
+            if let Ok(list) = sessions.lock() {
+                for s in list.iter() {
+                    if let Ok(mut g) = s.lock() {
+                        g.handoff_gen = g.handoff_gen.wrapping_add(1);
+                        g.pending_backend = None;
+                        g.pending_local_sockaddr = None;
+                        g.two_phase_cutover = false;
+                        if g.backend.is_none() {
+                            g.backend = g.prev_backend.take();
+                        } else {
+                            g.prev_backend = None;
+                        }
+                        g.frozen = false;
+                    }
+                }
+            }
+            ProxyControlResp::Ack
+        }
+        ProxyControlReq::Shutdown => {
+            stop_flag.store(true, Ordering::Release);
+            ProxyControlResp::Ack
+        }
+    }
+}
+
+fn run_proxy_control_tcp(
+    listener: TcpListener,
+    expected_token: Option<String>,
+    sessions: Arc<Mutex<Vec<Arc<Mutex<ProxySessionState>>>>>,
+    target_addr_live: Arc<Mutex<SocketAddr>>,
+    handoff_cfg: Arc<(Option<String>, Option<String>)>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    while !stop_flag.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                let mut hdr = [0u8; 4];
+                if stream.read_exact(&mut hdr).is_err() {
+                    continue;
+                }
+                let flen = u32::from_le_bytes(hdr) as usize;
+                if flen == 0 || flen > 4 * 1024 * 1024 {
+                    continue;
+                }
+                let mut body = vec![0u8; flen];
+                if stream.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                let resp = match decode_frame::<(Option<String>, ProxyControlReq)>(&body) {
+                    Ok((got_tok, req)) => {
+                        let authed = match expected_token.as_deref() {
+                            Some(exp) if !exp.is_empty() => got_tok.as_deref() == Some(exp),
+                            _ => true,
+                        };
+                        if !authed {
+                            ProxyControlResp::Error("proxy TCP control token rejected".into())
+                        } else {
+                            dispatch_proxy_control_req(
+                                req,
+                                &sessions,
+                                &target_addr_live,
+                                &handoff_cfg,
+                                &stop_flag,
+                            )
+                        }
+                    }
+                    Err(e) => ProxyControlResp::Error(e.to_string()),
+                };
+                if let Ok(frame) = encode_frame(&resp) {
+                    let _ = stream.write_all(&frame);
+                }
+            }
+            Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
 unsafe fn run_proxy_control_pipe(
     pipe_name: &str,
     sessions: Arc<Mutex<Vec<Arc<Mutex<ProxySessionState>>>>>,
+    target_addr_live: Arc<Mutex<SocketAddr>>,
+    handoff_cfg: Arc<(Option<String>, Option<String>)>,
     stop_flag: Arc<AtomicBool>,
     ready_flag: Arc<AtomicBool>,
 ) {
@@ -519,7 +855,7 @@ unsafe fn run_proxy_control_pipe(
             }
         }
         if connected {
-            handle_proxy_ctl_client(pipe, &sessions, &stop_flag);
+            handle_proxy_ctl_client(pipe, &sessions, &target_addr_live, &handoff_cfg, &stop_flag);
             let _ = FlushFileBuffers(pipe);
             let _ = DisconnectNamedPipe(pipe);
         }
@@ -533,6 +869,8 @@ unsafe fn run_proxy_control_pipe(
 unsafe fn handle_proxy_ctl_client(
     pipe: HANDLE,
     sessions: &Arc<Mutex<Vec<Arc<Mutex<ProxySessionState>>>>>,
+    target_addr_live: &Arc<Mutex<SocketAddr>>,
+    handoff_cfg: &(Option<String>, Option<String>),
     stop_flag: &Arc<AtomicBool>,
 ) {
     let mut len_buf = [0u8; 4];
@@ -555,49 +893,7 @@ unsafe fn handle_proxy_ctl_client(
     }
 
     let resp = match decode_frame::<ProxyControlReq>(&payload) {
-        Ok(ProxyControlReq::Status) => {
-            let mut active = 0usize;
-            let mut any_frozen = false;
-            if let Ok(mut list) = sessions.lock() {
-                list.retain(|s| s.lock().map(|g| g.alive).unwrap_or(false));
-                active = list.len();
-                for s in list.iter() {
-                    if let Ok(g) = s.lock() {
-                        if g.frozen {
-                            any_frozen = true;
-                        }
-                    }
-                }
-            }
-            ProxyControlResp::Status {
-                active_sessions: active,
-                frozen: any_frozen,
-            }
-        }
-        Ok(ProxyControlReq::FreezeAndPrepareHandoff) => match prepare_handoff_sessions(sessions) {
-            Ok(list) => ProxyControlResp::HandoffReady { sessions: list },
-            Err(e) => ProxyControlResp::Error(e.to_string()),
-        },
-        Ok(ProxyControlReq::AbortHandoff) => {
-            if let Ok(list) = sessions.lock() {
-                for s in list.iter() {
-                    if let Ok(mut g) = s.lock() {
-                        g.handoff_gen = g.handoff_gen.wrapping_add(1);
-                        if g.backend.is_none() {
-                            g.backend = g.prev_backend.take();
-                        } else {
-                            g.prev_backend = None;
-                        }
-                        g.frozen = false;
-                    }
-                }
-            }
-            ProxyControlResp::Ack
-        }
-        Ok(ProxyControlReq::Shutdown) => {
-            stop_flag.store(true, Ordering::Release);
-            ProxyControlResp::Ack
-        }
+        Ok(req) => dispatch_proxy_control_req(req, sessions, target_addr_live, handoff_cfg, stop_flag),
         Err(e) => ProxyControlResp::Error(e.to_string()),
     };
 
@@ -605,6 +901,38 @@ unsafe fn handle_proxy_ctl_client(
         let mut written = 0u32;
         let _ = WriteFile(pipe, Some(&frame), Some(&mut written), None);
     }
+}
+
+pub fn send_proxy_control_rpc_auto(
+    endpoint: &str,
+    ctl_token: Option<&str>,
+    req: &ProxyControlReq,
+) -> Result<ProxyControlResp> {
+    let trimmed = endpoint.trim();
+    if !trimmed.starts_with(r"\\.\pipe\")
+        && (trimmed.contains(':') || trimmed.parse::<u16>().is_ok())
+    {
+        let addr = parse_socket_spec(trimmed)?;
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+            .with_context(|| format!("connecting to proxy TCP control plane {addr}"))?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        let wire_req: (Option<String>, ProxyControlReq) =
+            (ctl_token.map(|s| s.to_string()), req.clone());
+        let frame = encode_frame(&wire_req)?;
+        stream.write_all(&frame)?;
+        let mut hdr = [0u8; 4];
+        stream.read_exact(&mut hdr)?;
+        let rlen = u32::from_le_bytes(hdr) as usize;
+        if rlen == 0 || rlen > 4 * 1024 * 1024 {
+            bail!("invalid proxy TCP control response length {rlen}");
+        }
+        let mut payload = vec![0u8; rlen];
+        stream.read_exact(&mut payload)?;
+        return decode_frame(&payload);
+    }
+    send_proxy_control_rpc(trimmed, req)
 }
 
 pub fn send_proxy_control_rpc(raw_pipe_name: &str, req: &ProxyControlReq) -> Result<ProxyControlResp> {

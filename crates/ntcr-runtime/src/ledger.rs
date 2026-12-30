@@ -114,21 +114,46 @@ pub fn tracked_worker_count() -> u32 {
     WORKER_TIDS.lock().map(|g| g.len() as u32).unwrap_or(0)
 }
 
+#[inline(never)]
+pub unsafe fn call_orig_nt_delay_exec(alertable: u8, delay_interval: *mut i64) -> i32 {
+    let ptr = ORIG_NT_DELAY_EXEC.load(Ordering::Acquire);
+    if ptr.is_null() {
+        std::hint::spin_loop();
+        return 0;
+    }
+    let orig: NtDelayExecutionFn = std::mem::transmute(ptr);
+    orig(alertable, delay_interval)
+}
+
+#[inline(never)]
+unsafe fn call_orig_nt_wait_single(handle: *mut c_void, alertable: u8, timeout: *mut i64) -> i32 {
+    let orig: NtWaitForSingleObjectFn =
+        std::mem::transmute(ORIG_NT_WAIT_SINGLE.load(Ordering::Acquire));
+    orig(handle, alertable, timeout)
+}
+
+#[inline(never)]
+unsafe fn call_orig_nt_wait_multi(
+    count: u32,
+    handles: *const *mut c_void,
+    wait_type: i32,
+    alertable: u8,
+    timeout: *mut i64,
+) -> i32 {
+    let orig: NtWaitForMultipleObjectsFn =
+        std::mem::transmute(ORIG_NT_WAIT_MULTI.load(Ordering::Acquire));
+    orig(count, handles, wait_type, alertable, timeout)
+}
+
 #[inline]
 pub fn check_quiesce_barrier() {
     if QUIESCE_ACTIVE.load(Ordering::Acquire) && !is_in_reentrancy() {
         let _g = ReentrancyGuard::force_enter();
         PARKED_WORKERS.fetch_add(1, Ordering::AcqRel);
-        let delay_ptr = ORIG_NT_DELAY_EXEC.load(Ordering::Acquire);
         while QUIESCE_ACTIVE.load(Ordering::Acquire) {
             unsafe {
-                if !delay_ptr.is_null() {
-                    let orig_delay: NtDelayExecutionFn = std::mem::transmute(delay_ptr);
-                    let mut rel_1ms: i64 = -10_000;
-                    let _ = orig_delay(0, &mut rel_1ms);
-                } else {
-                    std::hint::spin_loop();
-                }
+                let mut rel_1ms: i64 = -10_000;
+                let _ = call_orig_nt_delay_exec(0, &mut rel_1ms);
             }
         }
         let _ = PARKED_WORKERS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
@@ -284,10 +309,8 @@ pub unsafe extern "system" fn hook_nt_wait_for_single_object(
     alertable: u8,
     timeout: *mut i64,
 ) -> i32 {
-    let orig: NtWaitForSingleObjectFn =
-        std::mem::transmute(ORIG_NT_WAIT_SINGLE.load(Ordering::Acquire));
     if !LEDGER_ACTIVE.load(Ordering::Acquire) || is_in_reentrancy() {
-        return orig(handle, alertable, timeout);
+        return call_orig_nt_wait_single(handle, alertable, timeout);
     }
     check_quiesce_barrier();
     let st = (|| {
@@ -297,9 +320,9 @@ pub unsafe extern "system" fn hook_nt_wait_for_single_object(
             let raw_to = *timeout;
             if raw_to >= 0 {
                 let pid_before = real_current_pid_fast();
-                let st = orig(handle, alertable, timeout);
+                let st = call_orig_nt_wait_single(handle, alertable, timeout);
                 if real_current_pid_fast() != pid_before && st != 0 && st != 0x0000_0102 {
-                    return orig(handle, alertable, timeout);
+                    return call_orig_nt_wait_single(handle, alertable, timeout);
                 }
                 return st;
             }
@@ -309,7 +332,7 @@ pub unsafe extern "system" fn hook_nt_wait_for_single_object(
                 let step = remaining_100ns.min(slice_100ns);
                 let mut rel = -step;
                 let pid_before = real_current_pid_fast();
-                let st = orig(handle, alertable, &mut rel);
+                let st = call_orig_nt_wait_single(handle, alertable, &mut rel);
                 let pid_after = real_current_pid_fast();
                 if pid_after != pid_before {
                     continue;
@@ -326,7 +349,7 @@ pub unsafe extern "system" fn hook_nt_wait_for_single_object(
             loop {
                 let mut rel = -slice_100ns;
                 let pid_before = real_current_pid_fast();
-                let st = orig(handle, alertable, &mut rel);
+                let st = call_orig_nt_wait_single(handle, alertable, &mut rel);
                 if real_current_pid_fast() != pid_before {
                     continue;
                 }
@@ -348,10 +371,8 @@ pub unsafe extern "system" fn hook_nt_wait_for_multiple_objects(
     alertable: u8,
     timeout: *mut i64,
 ) -> i32 {
-    let orig: NtWaitForMultipleObjectsFn =
-        std::mem::transmute(ORIG_NT_WAIT_MULTI.load(Ordering::Acquire));
     if !LEDGER_ACTIVE.load(Ordering::Acquire) || is_in_reentrancy() {
-        return orig(count, handles, wait_type, alertable, timeout);
+        return call_orig_nt_wait_multi(count, handles, wait_type, alertable, timeout);
     }
     check_quiesce_barrier();
     let st = (|| {
@@ -361,9 +382,9 @@ pub unsafe extern "system" fn hook_nt_wait_for_multiple_objects(
             let raw_to = *timeout;
             if raw_to >= 0 {
                 let pid_before = real_current_pid_fast();
-                let st = orig(count, handles, wait_type, alertable, timeout);
+                let st = call_orig_nt_wait_multi(count, handles, wait_type, alertable, timeout);
                 if real_current_pid_fast() != pid_before && st != 0 && st != 0x0000_0102 {
-                    return orig(count, handles, wait_type, alertable, timeout);
+                    return call_orig_nt_wait_multi(count, handles, wait_type, alertable, timeout);
                 }
                 return st;
             }
@@ -373,7 +394,7 @@ pub unsafe extern "system" fn hook_nt_wait_for_multiple_objects(
                 let step = remaining_100ns.min(slice_100ns);
                 let mut rel = -step;
                 let pid_before = real_current_pid_fast();
-                let st = orig(count, handles, wait_type, alertable, &mut rel);
+                let st = call_orig_nt_wait_multi(count, handles, wait_type, alertable, &mut rel);
                 if real_current_pid_fast() != pid_before {
                     continue;
                 }
@@ -389,7 +410,7 @@ pub unsafe extern "system" fn hook_nt_wait_for_multiple_objects(
             loop {
                 let mut rel = -slice_100ns;
                 let pid_before = real_current_pid_fast();
-                let st = orig(count, handles, wait_type, alertable, &mut rel);
+                let st = call_orig_nt_wait_multi(count, handles, wait_type, alertable, &mut rel);
                 if real_current_pid_fast() != pid_before {
                     continue;
                 }
@@ -408,8 +429,6 @@ pub unsafe extern "system" fn hook_nt_delay_execution(
     alertable: u8,
     delay_interval: *mut i64,
 ) -> i32 {
-    let orig: NtDelayExecutionFn =
-        std::mem::transmute(ORIG_NT_DELAY_EXEC.load(Ordering::Acquire));
     let active = LEDGER_ACTIVE.load(Ordering::Acquire) && !is_in_reentrancy();
     if active {
         check_quiesce_barrier();
@@ -417,7 +436,7 @@ pub unsafe extern "system" fn hook_nt_delay_execution(
     let st = {
         let _wait_cnt = KernelWaitCounter::enter();
         let pid_before = real_current_pid_fast();
-        let s = orig(alertable, delay_interval);
+        let s = call_orig_nt_delay_exec(alertable, delay_interval);
         if real_current_pid_fast() != pid_before {
             0
         } else {
