@@ -6,7 +6,8 @@ use std::path::Path;
 use thiserror::Error;
 
 pub const IMAGE_MAGIC: [u8; 8] = *b"NTCRIMG1";
-pub const IMAGE_VERSION: u32 = 5;
+pub const IMAGE_VERSION: u32 = 6;
+pub const LEGACY_IMAGE_VERSION_V5: u32 = 5;
 pub const LEGACY_IMAGE_VERSION_V4: u32 = 4;
 pub const HEADER_SIZE: usize = 96;
 
@@ -27,8 +28,8 @@ pub const VALLOC_ARENA_END: u64 = 0x0000_01D0_0000_0000;
 pub const RUNTIME_PRIVATE_BASE: u64 = 0x0000_0300_0000_0000;
 pub const RUNTIME_PRIVATE_END: u64 = 0x0000_0301_0000_0000;
 
-pub const CUDA_VMM_ARENA_BASE: u64 = 0x0000_000C_0000_0000;
-pub const CUDA_VMM_ARENA_END: u64 = 0x0000_0010_0000_0000;
+pub const CUDA_VMM_ARENA_BASE: u64 = 0x0000_0014_0000_0000;
+pub const CUDA_VMM_ARENA_END: u64 = 0x0000_0030_0000_0000;
 
 #[inline]
 pub const fn in_cuda_vmm_arena(addr: u64) -> bool {
@@ -158,7 +159,10 @@ impl FileHeader {
             return Err(FormatError::InvalidMagic);
         }
         let version = u32::from_le_bytes(buf[8..12].try_into().unwrap());
-        if version != IMAGE_VERSION && version != LEGACY_IMAGE_VERSION_V4 {
+        if version != IMAGE_VERSION
+            && version != LEGACY_IMAGE_VERSION_V5
+            && version != LEGACY_IMAGE_VERSION_V4
+        {
             return Err(FormatError::UnsupportedVersion(version));
         }
         let flags = u32::from_le_bytes(buf[12..16].try_into().unwrap());
@@ -235,6 +239,8 @@ pub struct ModuleRecord {
     pub tls_template_len: usize,
     #[serde(default)]
     pub text_blake3: [u8; 32],
+    #[serde(default)]
+    pub named_exports: Vec<(u32, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -258,6 +264,10 @@ pub struct ThreadRecord {
     pub tls_slots: Vec<u64>,
     pub tls_expansion_slots: Vec<u64>,
     pub static_tls: Vec<StaticTlsEntry>,
+    #[serde(default)]
+    pub at_nt_syscall_ret: bool,
+    #[serde(default)]
+    pub at_nt_syscall_entry: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -661,6 +671,43 @@ pub struct ConsoleStateRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct ThreadRecordLegacy {
+    tid: u32,
+    virtual_tid: u32,
+    creation_order: usize,
+    teb_base: u64,
+    stack_base: u64,
+    stack_limit: u64,
+    deallocation_stack: u64,
+    context_bytes: Vec<u8>,
+    xstate_bytes: Vec<u8>,
+    tls_slots: Vec<u64>,
+    tls_expansion_slots: Vec<u64>,
+    static_tls: Vec<StaticTlsEntry>,
+}
+
+impl From<ThreadRecordLegacy> for ThreadRecord {
+    fn from(t: ThreadRecordLegacy) -> Self {
+        Self {
+            tid: t.tid,
+            virtual_tid: t.virtual_tid,
+            creation_order: t.creation_order,
+            teb_base: t.teb_base,
+            stack_base: t.stack_base,
+            stack_limit: t.stack_limit,
+            deallocation_stack: t.deallocation_stack,
+            context_bytes: t.context_bytes,
+            xstate_bytes: t.xstate_bytes,
+            tls_slots: t.tls_slots,
+            tls_expansion_slots: t.tls_expansion_slots,
+            static_tls: t.static_tls,
+            at_nt_syscall_ret: false,
+            at_nt_syscall_entry: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ModuleRecordV4 {
     full_path: String,
     basename_lower: String,
@@ -676,10 +723,57 @@ struct ModuleRecordV4 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct ModuleRecordV5 {
+    full_path: String,
+    basename_lower: String,
+    base: u64,
+    size: u64,
+    pe_timestamp: u32,
+    file_size: u64,
+    tier: ModuleTier,
+    security_cookie_va: Option<u64>,
+    security_cookie_value: Option<u64>,
+    tls_index_va: Option<u64>,
+    tls_template_len: usize,
+    text_blake3: [u8; 32],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ImageMetadataV4 {
     manifest: ImageManifest,
     modules: Vec<ModuleRecordV4>,
-    threads: Vec<ThreadRecord>,
+    threads: Vec<ThreadRecordLegacy>,
+    handles: Vec<HandleRecord>,
+    bootstrap_heap_chunks: Vec<BootstrapHeapChunk>,
+    cow_extents: Vec<CowExtentMeta>,
+    private_allocations: Vec<PrivateAllocationMeta>,
+    private_payload_section_id: Option<u32>,
+    incremental_parent: Option<IncrementalParentRef>,
+    dirty_pages: Vec<DirtyPageMeta>,
+    incremental_payload_section_id: Option<u32>,
+    unmapped_extents: Vec<(u64, u64)>,
+    protection_updates: Vec<(u64, u64, u32)>,
+    iocp_associations: Vec<IocpAssociationRecord>,
+    queued_iocp_packets: Vec<QueuedIocpPacketRecord>,
+    wait_completion_packets: Vec<WaitCompletionPacketRecord>,
+    pending_accept_ex: Vec<PendingAcceptExRecord>,
+    pending_wsa_recv: Vec<PendingWsaRecvRecord>,
+    shared_sections: Vec<SharedSectionBlobRecord>,
+    shared_section_views: Vec<SharedSectionViewRecord>,
+    console_state: Option<ConsoleStateRecord>,
+    frozen_native_heaps: Vec<u64>,
+    frozen_heap_ranges: Vec<(u64, u64)>,
+    crt_fds: Vec<CrtFdRecord>,
+    late_attach_warnings: Vec<String>,
+    gpu_state: Option<GpuCheckpointState>,
+    tree_manifest: Option<ProcessTreeManifest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ImageMetadataV5 {
+    manifest: ImageManifest,
+    modules: Vec<ModuleRecordV5>,
+    threads: Vec<ThreadRecordLegacy>,
     handles: Vec<HandleRecord>,
     bootstrap_heap_chunks: Vec<BootstrapHeapChunk>,
     cow_extents: Vec<CowExtentMeta>,
@@ -726,9 +820,10 @@ impl From<ImageMetadataV4> for ImageMetadata {
                     tls_index_va: m.tls_index_va,
                     tls_template_len: m.tls_template_len,
                     text_blake3: [0u8; 32],
+                    named_exports: Vec::new(),
                 })
                 .collect(),
-            threads: v4.threads,
+            threads: v4.threads.into_iter().map(ThreadRecord::from).collect(),
             handles: v4.handles,
             bootstrap_heap_chunks: v4.bootstrap_heap_chunks,
             cow_extents: v4.cow_extents,
@@ -1219,8 +1314,58 @@ pub fn load_and_verify(path: &Path, verify_all_payloads: bool) -> Result<Verifie
                     let v4: ImageMetadataV4 = bincode::deserialize(&meta_buf)
                         .context("deserializing legacy v4 metadata")?;
                     ImageMetadata::from(v4)
+                } else if header.version == LEGACY_IMAGE_VERSION_V5 {
+                    let v5: ImageMetadataV5 = bincode::deserialize(&meta_buf)
+                        .context("deserializing legacy v5 metadata")?;
+                    ImageMetadata {
+                        manifest: v5.manifest,
+                        modules: v5
+                            .modules
+                            .into_iter()
+                            .map(|m| ModuleRecord {
+                                full_path: m.full_path,
+                                basename_lower: m.basename_lower,
+                                base: m.base,
+                                size: m.size,
+                                pe_timestamp: m.pe_timestamp,
+                                file_size: m.file_size,
+                                tier: m.tier,
+                                security_cookie_va: m.security_cookie_va,
+                                security_cookie_value: m.security_cookie_value,
+                                tls_index_va: m.tls_index_va,
+                                tls_template_len: m.tls_template_len,
+                                text_blake3: m.text_blake3,
+                                named_exports: Vec::new(),
+                            })
+                            .collect(),
+                        threads: v5.threads.into_iter().map(ThreadRecord::from).collect(),
+                        handles: v5.handles,
+                        bootstrap_heap_chunks: v5.bootstrap_heap_chunks,
+                        cow_extents: v5.cow_extents,
+                        private_allocations: v5.private_allocations,
+                        private_payload_section_id: v5.private_payload_section_id,
+                        incremental_parent: v5.incremental_parent,
+                        dirty_pages: v5.dirty_pages,
+                        incremental_payload_section_id: v5.incremental_payload_section_id,
+                        unmapped_extents: v5.unmapped_extents,
+                        protection_updates: v5.protection_updates,
+                        iocp_associations: v5.iocp_associations,
+                        queued_iocp_packets: v5.queued_iocp_packets,
+                        wait_completion_packets: v5.wait_completion_packets,
+                        pending_accept_ex: v5.pending_accept_ex,
+                        pending_wsa_recv: v5.pending_wsa_recv,
+                        shared_sections: v5.shared_sections,
+                        shared_section_views: v5.shared_section_views,
+                        console_state: v5.console_state,
+                        frozen_native_heaps: v5.frozen_native_heaps,
+                        frozen_heap_ranges: v5.frozen_heap_ranges,
+                        crt_fds: v5.crt_fds,
+                        late_attach_warnings: v5.late_attach_warnings,
+                        gpu_state: v5.gpu_state,
+                        tree_manifest: v5.tree_manifest,
+                    }
                 } else {
-                    bincode::deserialize(&meta_buf).context("deserializing v5 metadata")?
+                    bincode::deserialize(&meta_buf).context("deserializing v6 metadata")?
                 };
                 metadata_opt = Some(decoded_meta);
             }

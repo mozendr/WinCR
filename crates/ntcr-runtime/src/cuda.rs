@@ -2767,22 +2767,26 @@ unsafe fn vmm_reserve_and_map_at_cursor(
 
     let prev_cursor = led.vmm_arena_cursor;
     if reserved_dptr == 0 {
+        let step_gran = gran.max(64 * 1024 * 1024);
         let mut candidate = led.vmm_arena_cursor.div_ceil(gran) * gran;
-        for _ in 0..128 {
+        for _ in 0..256 {
             if candidate.saturating_add(aligned_size) > CUDA_VMM_ARENA_END {
                 return Err(CUDA_ERROR_OUT_OF_MEMORY);
             }
             let mut got = 0u64;
             let rc = orig_reserve(&mut got, aligned_size as usize, gran as usize, candidate, 0);
-            if rc == CUDA_SUCCESS && got == candidate {
+            if rc == CUDA_SUCCESS
+                && got >= candidate
+                && got.saturating_add(aligned_size) <= CUDA_VMM_ARENA_END
+            {
                 reserved_dptr = got;
-                led.vmm_arena_cursor = candidate + aligned_size;
+                led.vmm_arena_cursor = got + aligned_size;
                 break;
             }
             if rc == CUDA_SUCCESS && got != 0 {
                 let _ = orig_addr_free(got, aligned_size as usize);
             }
-            candidate = candidate.saturating_add(gran);
+            candidate = candidate.saturating_add(step_gran);
         }
     }
     if reserved_dptr == 0 {

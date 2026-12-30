@@ -5,11 +5,14 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{SetLastError, WIN32_ERROR};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
 #[link(name = "ntdll")]
 extern "system" {
     fn NtTerminateThread(ThreadHandle: *mut c_void, ExitStatus: i32) -> i32;
+    fn RtlNtStatusToDosError(Status: i32) -> u32;
 }
 
 pub type NtCreateEventFn = unsafe extern "system" fn(
@@ -54,6 +57,15 @@ pub type CreateThreadFn = unsafe extern "system" fn(
     *mut u32,
 ) -> *mut c_void;
 
+pub type Win32SleepFn = unsafe extern "system" fn(u32);
+pub type Win32SleepExFn = unsafe extern "system" fn(u32, i32) -> u32;
+pub type Win32WaitSingleFn = unsafe extern "system" fn(*mut c_void, u32) -> u32;
+pub type Win32WaitSingleExFn = unsafe extern "system" fn(*mut c_void, u32, i32) -> u32;
+pub type Win32WaitMultiFn =
+    unsafe extern "system" fn(u32, *const *mut c_void, i32, u32) -> u32;
+pub type Win32WaitMultiExFn =
+    unsafe extern "system" fn(u32, *const *mut c_void, i32, u32, i32) -> u32;
+
 pub static ORIG_NT_CREATE_EVENT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 pub static ORIG_NT_CREATE_MUTANT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 pub static ORIG_NT_CREATE_SEMAPHORE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
@@ -62,6 +74,18 @@ pub static ORIG_NT_WAIT_SINGLE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 pub static ORIG_NT_WAIT_MULTI: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 pub static ORIG_NT_DELAY_EXEC: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 pub static ORIG_CREATE_THREAD: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+pub static ORIG_SLEEP_KBASE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+pub static ORIG_SLEEP_K32: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+pub static ORIG_SLEEP_EX_KBASE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+pub static ORIG_SLEEP_EX_K32: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+pub static ORIG_WAIT_SINGLE_KBASE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+pub static ORIG_WAIT_SINGLE_K32: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+pub static ORIG_WAIT_SINGLE_EX_KBASE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+pub static ORIG_WAIT_SINGLE_EX_K32: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+pub static ORIG_WAIT_MULTI_KBASE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+pub static ORIG_WAIT_MULTI_K32: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+pub static ORIG_WAIT_MULTI_EX_KBASE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+pub static ORIG_WAIT_MULTI_EX_K32: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
 static LEDGER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static QUIESCE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -258,6 +282,40 @@ pub fn distinct_quiesced_workers_status() -> (u32, bool) {
     (quiesced, main_ok && quiesced == expected)
 }
 
+pub fn distinct_parked_workers_status() -> (u32, bool) {
+    let _guard = ReentrancyGuard::force_enter();
+    std::sync::atomic::fence(Ordering::SeqCst);
+    let ctl_tid = crate::control::current_control_tid();
+    let main_tid = MAIN_TID.load(Ordering::Acquire);
+    let main_waiting_unparked = main_tid != 0
+        && main_tid != ctl_tid
+        && is_tid_in_table(main_tid, &WAITING_TID_TABLE)
+        && !is_tid_in_table(main_tid, &PARKED_TID_TABLE);
+    let main_ok = !main_waiting_unparked
+        && (main_tid == 0
+            || main_tid == ctl_tid
+            || is_tid_in_table(main_tid, &PARKED_TID_TABLE));
+    let tids: Vec<u32> = WORKER_TIDS
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if tids.is_empty() {
+        return (0, main_ok);
+    }
+    let mut parked = 0u32;
+    let mut expected = 0u32;
+    for &tid in &tids {
+        if tid == 0 || tid == ctl_tid {
+            continue;
+        }
+        expected += 1;
+        if is_tid_in_table(tid, &PARKED_TID_TABLE) {
+            parked += 1;
+        }
+    }
+    (parked, main_ok && parked == expected)
+}
+
 pub fn tracked_worker_count() -> u32 {
     let _guard = ReentrancyGuard::force_enter();
     WORKER_TIDS.lock().map(|g| g.len() as u32).unwrap_or(0)
@@ -302,10 +360,20 @@ pub fn check_quiesce_barrier() {
         let slot = record_tid_enter(tid, &PARKED_TID_TABLE, &PARKED_DEPTH_TABLE);
         PARKED_WORKERS.fetch_add(1, Ordering::AcqRel);
         std::sync::atomic::fence(Ordering::SeqCst);
+        let t0 = Instant::now();
         while QUIESCE_ACTIVE.load(Ordering::SeqCst) {
-            unsafe {
-                let mut rel_1ms: i64 = -10_000;
-                let _ = call_orig_nt_delay_exec(0, &mut rel_1ms);
+            if t0.elapsed() < Duration::from_millis(450) {
+                for _ in 0..256 {
+                    if !QUIESCE_ACTIVE.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+            } else {
+                unsafe {
+                    let mut rel_1ms: i64 = -10_000;
+                    let _ = call_orig_nt_delay_exec(0, &mut rel_1ms);
+                }
             }
         }
         record_tid_leave(slot, &PARKED_TID_TABLE, &PARKED_DEPTH_TABLE);
@@ -513,6 +581,9 @@ pub unsafe extern "system" fn hook_nt_wait_for_single_object(
                     remaining_100ns -= step;
                     continue;
                 }
+                if st == 0x0000_0101 {
+                    continue;
+                }
                 return st;
             }
             0x0000_0102
@@ -531,7 +602,7 @@ pub unsafe extern "system" fn hook_nt_wait_for_single_object(
                     }
                     continue;
                 }
-                if st == 0x0000_0102 {
+                if st == 0x0000_0102 || st == 0x0000_0101 {
                     continue;
                 }
                 return st;
@@ -600,6 +671,9 @@ pub unsafe extern "system" fn hook_nt_wait_for_multiple_objects(
                     remaining_100ns -= step;
                     continue;
                 }
+                if st == 0x0000_0101 {
+                    continue;
+                }
                 return st;
             }
             0x0000_0102
@@ -618,7 +692,7 @@ pub unsafe extern "system" fn hook_nt_wait_for_multiple_objects(
                     }
                     continue;
                 }
-                if st == 0x0000_0102 {
+                if st == 0x0000_0102 || st == 0x0000_0101 {
                     continue;
                 }
                 return st;
@@ -636,23 +710,203 @@ pub unsafe extern "system" fn hook_nt_delay_execution(
     delay_interval: *mut i64,
 ) -> i32 {
     let active = LEDGER_ACTIVE.load(Ordering::Acquire) && !is_in_reentrancy();
-    if active {
-        check_quiesce_barrier();
+    if !active {
+        return call_orig_nt_delay_exec(alertable, delay_interval);
     }
-    let st = {
+    check_quiesce_barrier();
+    let st = (|| {
         let _wait_cnt = KernelWaitCounter::enter();
-        let pid_before = real_current_pid_fast();
-        let s = call_orig_nt_delay_exec(alertable, delay_interval);
-        if real_current_pid_fast() != pid_before {
-            0
-        } else {
-            s
+        if delay_interval.is_null() {
+            loop {
+                if is_quiesce_requested() {
+                    check_quiesce_barrier();
+                }
+                let mut rel: i64 = -200_000;
+                let s = call_orig_nt_delay_exec(alertable, &mut rel);
+                if s == 0x0000_00C0 && alertable != 0 {
+                    return s;
+                }
+            }
         }
-    };
-    if active {
-        check_quiesce_barrier();
-    }
+        let raw = *delay_interval;
+        if raw >= 0 || raw >= -200_000 {
+            let pid_before = real_current_pid_fast();
+            let s = call_orig_nt_delay_exec(alertable, delay_interval);
+            if real_current_pid_fast() != pid_before {
+                return 0;
+            }
+            return s;
+        }
+        let mut remaining_100ns = -raw;
+        let slice_100ns: i64 = 200_000;
+        while remaining_100ns > 0 {
+            if is_quiesce_requested() {
+                check_quiesce_barrier();
+            }
+            let step = remaining_100ns.min(slice_100ns);
+            let mut rel = -step;
+            let pid_before = real_current_pid_fast();
+            let s = call_orig_nt_delay_exec(alertable, &mut rel);
+            if real_current_pid_fast() != pid_before {
+                continue;
+            }
+            if s == 0x0000_00C0 && alertable != 0 {
+                return s;
+            }
+            if s == 0x0000_0101 {
+                continue;
+            }
+            if s < 0 {
+                return s;
+            }
+            remaining_100ns -= step;
+        }
+        0
+    })();
+    check_quiesce_barrier();
     st
+}
+
+#[inline]
+fn is_special_win32_wait_handle(h: *mut c_void) -> bool {
+    let v = h as usize;
+    if v == 0 || (v & 3) == 3 || v >= 0xFFFF_FFF0 {
+        return true;
+    }
+    let low32 = v as u32;
+    let hi32 = (v >> 32) as u32;
+    low32 >= 0xFFFF_FFF0 && (hi32 == 0 || hi32 == 0xFFFF_FFFF)
+}
+
+pub unsafe extern "system" fn hook_sleep_ex(dw_milliseconds: u32, b_alertable: i32) -> u32 {
+    if !LEDGER_ACTIVE.load(Ordering::Acquire) || is_in_reentrancy() {
+        let ptr = ORIG_SLEEP_EX_KBASE.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            let orig: Win32SleepExFn = std::mem::transmute(ptr);
+            return orig(dw_milliseconds, b_alertable);
+        }
+    }
+    let alert = u8::from(b_alertable != 0);
+    let st = if dw_milliseconds == 0xFFFF_FFFF {
+        hook_nt_delay_execution(alert, null_mut())
+    } else {
+        let mut rel: i64 = -((dw_milliseconds as i64).saturating_mul(10_000));
+        hook_nt_delay_execution(alert, &mut rel)
+    };
+    if st == 0x0000_00C0 && b_alertable != 0 {
+        0x0000_00C0
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "system" fn hook_sleep(dw_milliseconds: u32) {
+    if !LEDGER_ACTIVE.load(Ordering::Acquire) || is_in_reentrancy() {
+        let ptr = ORIG_SLEEP_KBASE.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            let orig: Win32SleepFn = std::mem::transmute(ptr);
+            orig(dw_milliseconds);
+            return;
+        }
+    }
+    let _ = hook_sleep_ex(dw_milliseconds, 0);
+}
+
+pub unsafe extern "system" fn hook_wait_for_single_object_ex(
+    handle: *mut c_void,
+    dw_milliseconds: u32,
+    b_alertable: i32,
+) -> u32 {
+    if !LEDGER_ACTIVE.load(Ordering::Acquire)
+        || is_in_reentrancy()
+        || is_special_win32_wait_handle(handle)
+    {
+        let ptr = ORIG_WAIT_SINGLE_EX_KBASE.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            let orig: Win32WaitSingleExFn = std::mem::transmute(ptr);
+            return orig(handle, dw_milliseconds, b_alertable);
+        }
+    }
+    let alert = u8::from(b_alertable != 0);
+    let mut rel: i64 = -((dw_milliseconds as i64).saturating_mul(10_000));
+    let to_ptr = if dw_milliseconds == 0xFFFF_FFFF {
+        null_mut()
+    } else {
+        &mut rel as *mut i64
+    };
+    let st = hook_nt_wait_for_single_object(handle, alert, to_ptr);
+    if st < 0 {
+        SetLastError(WIN32_ERROR(RtlNtStatusToDosError(st)));
+        0xFFFF_FFFF
+    } else {
+        st as u32
+    }
+}
+
+pub unsafe extern "system" fn hook_wait_for_single_object(
+    handle: *mut c_void,
+    dw_milliseconds: u32,
+) -> u32 {
+    if !LEDGER_ACTIVE.load(Ordering::Acquire)
+        || is_in_reentrancy()
+        || is_special_win32_wait_handle(handle)
+    {
+        let ptr = ORIG_WAIT_SINGLE_KBASE.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            let orig: Win32WaitSingleFn = std::mem::transmute(ptr);
+            return orig(handle, dw_milliseconds);
+        }
+    }
+    hook_wait_for_single_object_ex(handle, dw_milliseconds, 0)
+}
+
+pub unsafe extern "system" fn hook_wait_for_multiple_objects_ex(
+    n_count: u32,
+    lp_handles: *const *mut c_void,
+    b_wait_all: i32,
+    dw_milliseconds: u32,
+    b_alertable: i32,
+) -> u32 {
+    let mut any_special = n_count == 0 || n_count > 64 || lp_handles.is_null();
+    if !any_special {
+        for i in 0..(n_count as usize) {
+            if is_special_win32_wait_handle(*lp_handles.add(i)) {
+                any_special = true;
+                break;
+            }
+        }
+    }
+    if !LEDGER_ACTIVE.load(Ordering::Acquire) || is_in_reentrancy() || any_special {
+        let ptr = ORIG_WAIT_MULTI_EX_KBASE.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            let orig: Win32WaitMultiExFn = std::mem::transmute(ptr);
+            return orig(n_count, lp_handles, b_wait_all, dw_milliseconds, b_alertable);
+        }
+    }
+    let wait_type = if b_wait_all != 0 { 0 } else { 1 };
+    let alert = u8::from(b_alertable != 0);
+    let mut rel: i64 = -((dw_milliseconds as i64).saturating_mul(10_000));
+    let to_ptr = if dw_milliseconds == 0xFFFF_FFFF {
+        null_mut()
+    } else {
+        &mut rel as *mut i64
+    };
+    let st = hook_nt_wait_for_multiple_objects(n_count, lp_handles, wait_type, alert, to_ptr);
+    if st < 0 {
+        SetLastError(WIN32_ERROR(RtlNtStatusToDosError(st)));
+        0xFFFF_FFFF
+    } else {
+        st as u32
+    }
+}
+
+pub unsafe extern "system" fn hook_wait_for_multiple_objects(
+    n_count: u32,
+    lp_handles: *const *mut c_void,
+    b_wait_all: i32,
+    dw_milliseconds: u32,
+) -> u32 {
+    hook_wait_for_multiple_objects_ex(n_count, lp_handles, b_wait_all, dw_milliseconds, 0)
 }
 
 struct WorkerTrampolineCtx {

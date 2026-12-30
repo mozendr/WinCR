@@ -984,9 +984,14 @@ fn validate_image_compatibility(leaf: &VerifiedImage) -> Result<()> {
         bail!("unsupported checkpoint architecture '{}'", mf.arch);
     }
     let (_, cur_build) = query_os_version();
-    if mf.os_build != 0 && cur_build != 0 && mf.os_build != cur_build {
+    if mf.os_build != 0
+        && cur_build != 0
+        && mf.os_build != cur_build
+        && !mf.runtime_instrumented
+        && leaf.metadata.modules.iter().all(|m| m.named_exports.is_empty())
+    {
         bail!(
-            "checkpoint Windows build mismatch: image build {} != host build {}",
+            "checkpoint Windows build mismatch: legacy image build {} != host build {}",
             mf.os_build,
             cur_build
         );
@@ -2227,6 +2232,12 @@ fn restore_with_loaded_chain(
             let _ = TerminateProcess(child.h_process, 1);
         }
         bail!("CUDA GPU restore failed in child pid={}: {gpu_err}", child.pid);
+    }
+    if let Some(ref cb_err) = inproc_rep.cross_build_error {
+        unsafe {
+            let _ = TerminateProcess(child.h_process, 1);
+        }
+        bail!("cross-build restore failed in child pid={}: {cb_err}", child.pid);
     }
     if let Some(ref broker) = opts.gpu_weight_broker {
         if broker.shared_weights_bytes > 0

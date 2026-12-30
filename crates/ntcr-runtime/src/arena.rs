@@ -153,6 +153,8 @@ static REBASED_OLD_ENDS: [AtomicU64; MAX_REBASED_MODULES] =
     [const { AtomicU64::new(0) }; MAX_REBASED_MODULES];
 static REBASED_DELTAS: [AtomicU64; MAX_REBASED_MODULES] =
     [const { AtomicU64::new(0) }; MAX_REBASED_MODULES];
+static CROSS_BUILD_EXPORT_MAP_PTR: AtomicPtr<(u64, u64)> = AtomicPtr::new(null_mut());
+static CROSS_BUILD_EXPORT_MAP_LEN: AtomicU32 = AtomicU32::new(0);
 
 pub static ORIG_RTL_ALLOCATE_HEAP: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 pub static ORIG_RTL_FREE_HEAP: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
@@ -811,6 +813,8 @@ pub unsafe fn init_arena_control(mode: RuntimeInitMode) -> Result<(), &'static s
     IS_RESTORED_PROCESS.store(is_restore, Ordering::Release);
     RESTORED_STACK_COUNT.store(0, Ordering::Release);
     REBASED_MOD_COUNT.store(0, Ordering::Release);
+    CROSS_BUILD_EXPORT_MAP_LEN.store(0, Ordering::Release);
+    CROSS_BUILD_EXPORT_MAP_PTR.store(null_mut(), Ordering::Release);
     for slot in &REENTRANT_TIDS {
         slot.store(0, Ordering::Release);
     }
@@ -1816,6 +1820,14 @@ pub unsafe extern "system" fn rust_rtl_decode_pointer_impl(
     if IS_RESTORED_PROCESS.load(Ordering::Acquire) && c0 != 0 && caller_has_restored_data(caller_rip)
     {
         let mut decoded = (ptr as u64).rotate_left(c0 & 0x3F) ^ (c0 as u64);
+        let cb_len = CROSS_BUILD_EXPORT_MAP_LEN.load(Ordering::Acquire) as usize;
+        let cb_ptr = CROSS_BUILD_EXPORT_MAP_PTR.load(Ordering::Acquire);
+        if cb_len > 0 && !cb_ptr.is_null() {
+            let slice = std::slice::from_raw_parts(cb_ptr, cb_len);
+            if let Ok(idx) = slice.binary_search_by_key(&decoded, |p| p.0) {
+                return slice[idx].1 as usize as *mut c_void;
+            }
+        }
         let rn = (REBASED_MOD_COUNT.load(Ordering::Acquire) as usize).min(MAX_REBASED_MODULES);
         for i in 0..rn {
             let s = REBASED_OLD_STARTS[i].load(Ordering::Relaxed);
@@ -1983,6 +1995,23 @@ pub fn register_rebased_modules(rebased: &[(u64, u64, i64)]) {
         }
     }
     REBASED_MOD_COUNT.store(n as u32, Ordering::Release);
+}
+
+pub fn register_cross_build_export_remaps(pairs: &[(u64, u64)]) {
+    if pairs.is_empty() {
+        CROSS_BUILD_EXPORT_MAP_LEN.store(0, Ordering::Release);
+        CROSS_BUILD_EXPORT_MAP_PTR.store(null_mut(), Ordering::Release);
+        return;
+    }
+    let _g = ReentrancyGuard::force_enter();
+    let mut owned = pairs.to_vec();
+    owned.sort_unstable_by_key(|p| p.0);
+    owned.dedup_by_key(|p| p.0);
+    let len = owned.len().min(u32::MAX as usize);
+    let boxed = owned.into_boxed_slice();
+    let raw = Box::into_raw(boxed) as *mut (u64, u64);
+    CROSS_BUILD_EXPORT_MAP_PTR.store(raw, Ordering::Release);
+    CROSS_BUILD_EXPORT_MAP_LEN.store(len as u32, Ordering::Release);
 }
 
 #[inline]

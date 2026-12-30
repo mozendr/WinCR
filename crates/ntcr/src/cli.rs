@@ -616,6 +616,7 @@ pub fn run() -> Result<()> {
                 tcp_proxy_token,
                 portable_cuda_ptx: true,
                 simulate_substrate_shift_delta: None,
+                simulate_cross_build_substrates: false,
                 simulate_abort_before_commit: false,
             })?;
             emit_output(&rec, receipt.as_ref())?;

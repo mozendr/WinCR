@@ -538,10 +538,16 @@ unsafe fn handle_one_client(pipe: HANDLE) {
                 SAVED_PRE_CKPT_EPOCH.store(prev_epoch, Ordering::Release);
                 if quiesce_workers {
                     set_quiesce(true);
-                    let deadline = Instant::now() + Duration::from_millis(250);
+                    let park_deadline = Instant::now() + Duration::from_millis(80);
+                    let full_deadline = Instant::now() + Duration::from_millis(260);
                     loop {
-                        if crate::ledger::distinct_quiesced_workers_status().1
-                            || Instant::now() >= deadline
+                        let now = Instant::now();
+                        if crate::ledger::distinct_parked_workers_status().1 {
+                            break;
+                        }
+                        if now >= park_deadline
+                            && (crate::ledger::distinct_quiesced_workers_status().1
+                                || now >= full_deadline)
                         {
                             break;
                         }
@@ -583,10 +589,16 @@ unsafe fn handle_one_client(pipe: HANDLE) {
                 let prev_epoch = WRITE_WATCH_EPOCH.swap(0, Ordering::AcqRel);
                 SAVED_PRE_CKPT_EPOCH.store(prev_epoch, Ordering::Release);
                 set_quiesce(true);
-                let deadline = Instant::now() + Duration::from_millis(350);
+                let park_deadline = Instant::now() + Duration::from_millis(80);
+                let full_deadline = Instant::now() + Duration::from_millis(350);
                 loop {
-                    if crate::ledger::distinct_quiesced_workers_status().1
-                        || Instant::now() >= deadline
+                    let now = Instant::now();
+                    if crate::ledger::distinct_parked_workers_status().1 {
+                        break;
+                    }
+                    if now >= park_deadline
+                        && (crate::ledger::distinct_quiesced_workers_status().1
+                            || now >= full_deadline)
                     {
                         break;
                     }

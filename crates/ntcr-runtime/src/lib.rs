@@ -37,35 +37,43 @@ use guard_hooks::{
     ORIG_NT_SET_VALUE_KEY, ORIG_WS_CONNECT, ORIG_WS_WSACONNECT,
 };
 use iocp::{
-    hook_create_named_pipe_w, hook_nt_alert_thread_by_thread_id,
+    hook_create_named_pipe_w, hook_get_queued_completion_status,
+    hook_get_queued_completion_status_ex, hook_nt_alert_thread_by_thread_id,
     hook_nt_associate_wait_completion_packet, hook_nt_cancel_timer,
     hook_nt_cancel_wait_completion_packet, hook_nt_create_io_completion, hook_nt_create_timer,
     hook_nt_create_wait_completion_packet, hook_nt_map_view_of_section, hook_nt_read_file,
     hook_nt_remove_io_completion, hook_nt_remove_io_completion_ex, hook_nt_set_io_completion,
     hook_nt_set_timer, hook_nt_unmap_view_of_section, hook_nt_wait_for_alert_by_thread_id,
     hook_rtl_wait_on_address, hook_rtl_wake_address_all, hook_rtl_wake_address_single,
-    hook_set_waitable_timer, hook_set_waitable_timer_ex, hook_ws_accept, hook_ws_bind,
-    hook_ws_closesocket, hook_ws_ioctlsocket, hook_ws_listen, hook_ws_recv, hook_ws_select,
-    hook_ws_setsockopt, hook_ws_socket, hook_wsa_accept, hook_wsa_event_select, hook_wsa_ioctl,
-    hook_wsa_poll, hook_wsa_recv, hook_wsa_socket_w, FN_GETPEERNAME, FN_GETSOCKNAME,
-    FN_WS_GETSOCKOPT, FN_WS_SELECT, FN_WS_SEND, ORIG_CREATE_NAMED_PIPE_W, ORIG_NT_ALERT_BY_TID,
-    ORIG_NT_ASSOC_WAIT_PACKET, ORIG_NT_CANCEL_TIMER, ORIG_NT_CANCEL_WAIT_PACKET,
-    ORIG_NT_CREATE_IOCP, ORIG_NT_CREATE_TIMER, ORIG_NT_CREATE_WAIT_PACKET, ORIG_NT_MAP_VIEW,
-    ORIG_NT_READ_FILE, ORIG_NT_REMOVE_IOCP, ORIG_NT_REMOVE_IOCP_EX, ORIG_NT_SET_IOCP,
-    ORIG_NT_SET_TIMER, ORIG_NT_UNMAP_VIEW, ORIG_NT_WAIT_ALERT_TID, ORIG_RTL_WAIT_ON_ADDR,
+    hook_set_waitable_timer, hook_set_waitable_timer_ex, hook_wait_on_address,
+    hook_win32_read_file, hook_ws_accept, hook_ws_bind, hook_ws_closesocket, hook_ws_ioctlsocket,
+    hook_ws_listen, hook_ws_recv, hook_ws_select, hook_ws_setsockopt, hook_ws_socket,
+    hook_wsa_accept, hook_wsa_event_select, hook_wsa_ioctl, hook_wsa_poll, hook_wsa_recv,
+    hook_wsa_socket_w, FN_GETPEERNAME, FN_GETSOCKNAME, FN_WS_GETSOCKOPT, FN_WS_SELECT, FN_WS_SEND,
+    ORIG_CREATE_NAMED_PIPE_W, ORIG_GQCS_EX_K32, ORIG_GQCS_EX_KBASE, ORIG_GQCS_K32,
+    ORIG_GQCS_KBASE, ORIG_NT_ALERT_BY_TID, ORIG_NT_ASSOC_WAIT_PACKET, ORIG_NT_CANCEL_TIMER,
+    ORIG_NT_CANCEL_WAIT_PACKET, ORIG_NT_CREATE_IOCP, ORIG_NT_CREATE_TIMER,
+    ORIG_NT_CREATE_WAIT_PACKET, ORIG_NT_MAP_VIEW, ORIG_NT_READ_FILE, ORIG_NT_REMOVE_IOCP,
+    ORIG_NT_REMOVE_IOCP_EX, ORIG_NT_SET_IOCP, ORIG_NT_SET_TIMER, ORIG_NT_UNMAP_VIEW,
+    ORIG_NT_WAIT_ALERT_TID, ORIG_READ_FILE_K32, ORIG_READ_FILE_KBASE, ORIG_RTL_WAIT_ON_ADDR,
     ORIG_RTL_WAKE_ADDR_ALL, ORIG_RTL_WAKE_ADDR_SINGLE, ORIG_SET_WAITABLE_TIMER,
-    ORIG_SET_WAITABLE_TIMER_EX, ORIG_WSA_ACCEPT, ORIG_WSA_EVENT_SELECT, ORIG_WSA_IOCTL,
-    ORIG_WSA_POLL, ORIG_WSA_RECV, ORIG_WSA_SOCKET_W, ORIG_WS_ACCEPT, ORIG_WS_BIND,
+    ORIG_SET_WAITABLE_TIMER_EX, ORIG_WAIT_ON_ADDR_KBASE, ORIG_WSA_ACCEPT, ORIG_WSA_EVENT_SELECT,
+    ORIG_WSA_IOCTL, ORIG_WSA_POLL, ORIG_WSA_RECV, ORIG_WSA_SOCKET_W, ORIG_WS_ACCEPT, ORIG_WS_BIND,
     ORIG_WS_CLOSESOCKET, ORIG_WS_IOCTLSOCKET, ORIG_WS_LISTEN, ORIG_WS_RECV, ORIG_WS_SELECT,
     ORIG_WS_SETSOCKOPT, ORIG_WS_SOCKET,
 };
 use ledger::{
     check_quiesce_barrier, hook_create_thread, hook_nt_close, hook_nt_create_event,
     hook_nt_create_mutant, hook_nt_create_semaphore, hook_nt_delay_execution,
-    hook_nt_wait_for_multiple_objects, hook_nt_wait_for_single_object, set_ledger_active,
+    hook_nt_wait_for_multiple_objects, hook_nt_wait_for_single_object, hook_sleep, hook_sleep_ex,
+    hook_wait_for_multiple_objects, hook_wait_for_multiple_objects_ex,
+    hook_wait_for_single_object, hook_wait_for_single_object_ex, set_ledger_active,
     KernelWaitCounter, NtWaitForMultipleObjectsFn, ORIG_CREATE_THREAD, ORIG_NT_CLOSE,
     ORIG_NT_CREATE_EVENT, ORIG_NT_CREATE_MUTANT, ORIG_NT_CREATE_SEMAPHORE, ORIG_NT_DELAY_EXEC,
-    ORIG_NT_WAIT_MULTI, ORIG_NT_WAIT_SINGLE,
+    ORIG_NT_WAIT_MULTI, ORIG_NT_WAIT_SINGLE, ORIG_SLEEP_EX_K32, ORIG_SLEEP_EX_KBASE,
+    ORIG_SLEEP_K32, ORIG_SLEEP_KBASE, ORIG_WAIT_MULTI_EX_K32, ORIG_WAIT_MULTI_EX_KBASE,
+    ORIG_WAIT_MULTI_K32, ORIG_WAIT_MULTI_KBASE, ORIG_WAIT_SINGLE_EX_K32, ORIG_WAIT_SINGLE_EX_KBASE,
+    ORIG_WAIT_SINGLE_K32, ORIG_WAIT_SINGLE_KBASE,
 };
 use minhook::MinHook;
 use ntcr_ipc::{
@@ -77,7 +85,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use windows::core::{s, w, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, BOOL, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+use windows::Win32::System::Threading::{
+    CreateEventW, FlsAlloc, SetEvent, TlsAlloc, FLS_OUT_OF_INDEXES, TLS_OUT_OF_INDEXES,
+};
 
 #[global_allocator]
 static GLOBAL_PRIVATE_ALLOC: RuntimePrivateAllocator = RuntimePrivateAllocator::new();
@@ -101,6 +111,26 @@ unsafe fn hook_export(
         .map_err(|_| "MinHook::create_hook failed")?;
     orig_slot.store(orig, Ordering::Release);
     Ok(())
+}
+
+unsafe fn hook_kbase_and_k32(
+    kbase: HMODULE,
+    k32: Option<HMODULE>,
+    symbol: PCSTR,
+    detour: *mut c_void,
+    orig_kb: &std::sync::atomic::AtomicPtr<c_void>,
+    orig_k32: &std::sync::atomic::AtomicPtr<c_void>,
+) {
+    let kb_addr = GetProcAddress(kbase, symbol).map(|f| f as usize);
+    if kb_addr.is_some() {
+        let _ = hook_export(kbase, symbol, detour, orig_kb);
+    }
+    if let Some(k32_mod) = k32 {
+        let k32_addr = GetProcAddress(k32_mod, symbol).map(|f| f as usize);
+        if k32_addr.is_some() && k32_addr != kb_addr {
+            let _ = hook_export(k32_mod, symbol, detour, orig_k32);
+        }
+    }
 }
 
 pub(crate) unsafe fn install_runtime_core(mode: RuntimeInitMode) -> Result<(), &'static str> {
@@ -384,56 +414,109 @@ pub(crate) unsafe fn install_runtime_core(mode: RuntimeInitMode) -> Result<(), &
         hook_set_waitable_timer_ex as *mut c_void,
         &ORIG_SET_WAITABLE_TIMER_EX,
     );
-    let _ = hook_export(
+    let k32_opt = GetModuleHandleW(w!("kernel32.dll")).ok();
+    hook_kbase_and_k32(
         kbase,
-        s!("DiscardVirtualMemory"),
-        hook_discard_virtual_memory as *mut c_void,
-        &ORIG_DISCARD_VM_KBASE,
-    );
-    let _ = hook_export(
-        kbase,
+        k32_opt,
         s!("GetCurrentProcessId"),
         hook_get_current_process_id as *mut c_void,
         &ORIG_GET_CURRENT_PID_KBASE,
+        &ORIG_GET_CURRENT_PID_K32,
     );
-    let _ = hook_export(
+    hook_kbase_and_k32(
         kbase,
+        k32_opt,
         s!("GetCurrentThreadId"),
         asm_hook_get_current_thread_id as *mut c_void,
         &ORIG_GET_CURRENT_TID_KBASE,
+        &ORIG_GET_CURRENT_TID_K32,
     );
-    if let Ok(k32) = GetModuleHandleW(w!("kernel32.dll")) {
-        let kb_addr = GetProcAddress(kbase, s!("GetCurrentProcessId")).map(|f| f as usize);
-        let k32_addr = GetProcAddress(k32, s!("GetCurrentProcessId")).map(|f| f as usize);
-        if k32_addr.is_some() && k32_addr != kb_addr {
-            let _ = hook_export(
-                k32,
-                s!("GetCurrentProcessId"),
-                hook_get_current_process_id as *mut c_void,
-                &ORIG_GET_CURRENT_PID_K32,
-            );
-        }
-        let kb_tid = GetProcAddress(kbase, s!("GetCurrentThreadId")).map(|f| f as usize);
-        let k32_tid = GetProcAddress(k32, s!("GetCurrentThreadId")).map(|f| f as usize);
-        if k32_tid.is_some() && k32_tid != kb_tid {
-            let _ = hook_export(
-                k32,
-                s!("GetCurrentThreadId"),
-                asm_hook_get_current_thread_id as *mut c_void,
-                &ORIG_GET_CURRENT_TID_K32,
-            );
-        }
-        let kb_dvm = GetProcAddress(kbase, s!("DiscardVirtualMemory")).map(|f| f as usize);
-        let k32_dvm = GetProcAddress(k32, s!("DiscardVirtualMemory")).map(|f| f as usize);
-        if k32_dvm.is_some() && k32_dvm != kb_dvm {
-            let _ = hook_export(
-                k32,
-                s!("DiscardVirtualMemory"),
-                hook_discard_virtual_memory as *mut c_void,
-                &ORIG_DISCARD_VM_K32,
-            );
-        }
-    }
+    hook_kbase_and_k32(
+        kbase,
+        k32_opt,
+        s!("DiscardVirtualMemory"),
+        hook_discard_virtual_memory as *mut c_void,
+        &ORIG_DISCARD_VM_KBASE,
+        &ORIG_DISCARD_VM_K32,
+    );
+    hook_kbase_and_k32(
+        kbase,
+        k32_opt,
+        s!("Sleep"),
+        hook_sleep as *mut c_void,
+        &ORIG_SLEEP_KBASE,
+        &ORIG_SLEEP_K32,
+    );
+    hook_kbase_and_k32(
+        kbase,
+        k32_opt,
+        s!("SleepEx"),
+        hook_sleep_ex as *mut c_void,
+        &ORIG_SLEEP_EX_KBASE,
+        &ORIG_SLEEP_EX_K32,
+    );
+    hook_kbase_and_k32(
+        kbase,
+        k32_opt,
+        s!("WaitForSingleObject"),
+        hook_wait_for_single_object as *mut c_void,
+        &ORIG_WAIT_SINGLE_KBASE,
+        &ORIG_WAIT_SINGLE_K32,
+    );
+    hook_kbase_and_k32(
+        kbase,
+        k32_opt,
+        s!("WaitForSingleObjectEx"),
+        hook_wait_for_single_object_ex as *mut c_void,
+        &ORIG_WAIT_SINGLE_EX_KBASE,
+        &ORIG_WAIT_SINGLE_EX_K32,
+    );
+    hook_kbase_and_k32(
+        kbase,
+        k32_opt,
+        s!("WaitForMultipleObjects"),
+        hook_wait_for_multiple_objects as *mut c_void,
+        &ORIG_WAIT_MULTI_KBASE,
+        &ORIG_WAIT_MULTI_K32,
+    );
+    hook_kbase_and_k32(
+        kbase,
+        k32_opt,
+        s!("WaitForMultipleObjectsEx"),
+        hook_wait_for_multiple_objects_ex as *mut c_void,
+        &ORIG_WAIT_MULTI_EX_KBASE,
+        &ORIG_WAIT_MULTI_EX_K32,
+    );
+    let _ = hook_export(
+        kbase,
+        s!("WaitOnAddress"),
+        hook_wait_on_address as *mut c_void,
+        &ORIG_WAIT_ON_ADDR_KBASE,
+    );
+    hook_kbase_and_k32(
+        kbase,
+        k32_opt,
+        s!("GetQueuedCompletionStatus"),
+        hook_get_queued_completion_status as *mut c_void,
+        &ORIG_GQCS_KBASE,
+        &ORIG_GQCS_K32,
+    );
+    hook_kbase_and_k32(
+        kbase,
+        k32_opt,
+        s!("GetQueuedCompletionStatusEx"),
+        hook_get_queued_completion_status_ex as *mut c_void,
+        &ORIG_GQCS_EX_KBASE,
+        &ORIG_GQCS_EX_K32,
+    );
+    hook_kbase_and_k32(
+        kbase,
+        k32_opt,
+        s!("ReadFile"),
+        hook_win32_read_file as *mut c_void,
+        &ORIG_READ_FILE_KBASE,
+        &ORIG_READ_FILE_K32,
+    );
 
     hook_export(
         ntdll,
@@ -627,6 +710,20 @@ pub(crate) unsafe fn install_runtime_core(mode: RuntimeInitMode) -> Result<(), &
     }
 
     MinHook::enable_all_hooks().map_err(|_| "MinHook::enable_all_hooks failed")?;
+    if matches!(mode, RuntimeInitMode::LaunchFresh) {
+        for _ in 0..24 {
+            let idx = TlsAlloc();
+            if idx == TLS_OUT_OF_INDEXES || idx >= 23 {
+                break;
+            }
+        }
+        for _ in 0..24 {
+            let fidx = FlsAlloc(None);
+            if fidx == FLS_OUT_OF_INDEXES || fidx >= 23 {
+                break;
+            }
+        }
+    }
     ledger::register_main_tid(arena::current_tid_fast());
     set_hooks_active(true);
     set_ledger_active(true);

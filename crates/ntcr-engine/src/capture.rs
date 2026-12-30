@@ -1516,12 +1516,21 @@ fn checkpoint_process_inner_hooks_ext(
                     .ok()
             });
             let file_size = fs::metadata(&rm.full_path).map(|m| m.len()).unwrap_or(0);
-            let text_blake3 = ntcr_sys::inspect_remote_pe_reloc_metadata(h_proc.0, rm.base, rm.size)
+            let reloc_meta = ntcr_sys::inspect_remote_pe_reloc_metadata(h_proc.0, rm.base, rm.size)
                 .or_else(|| {
                     ntcr_sys::inspect_remote_pe_reloc_metadata(clone_handle, rm.base, rm.size)
-                })
+                });
+            let text_blake3 = reloc_meta
+                .as_ref()
                 .map(|m| m.text_blake3)
                 .unwrap_or([0u8; 32]);
+            let named_exports = if tier == ModuleTier::Substrate {
+                reloc_meta
+                    .map(|m| m.named_exports)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
 
             modules.push(ModuleRecord {
                 full_path: rm.full_path.clone(),
@@ -1536,6 +1545,7 @@ fn checkpoint_process_inner_hooks_ext(
                 tls_index_va: pe.as_ref().and_then(|p| p.tls_index_va),
                 tls_template_len: pe.as_ref().map(|p| p.tls_template_len).unwrap_or(0),
                 text_blake3,
+                named_exports,
             });
         }
 
@@ -2147,6 +2157,9 @@ fn walk_pss_threads(
             })
             .unwrap_or(tid);
 
+        let (at_nt_syscall_ret, at_nt_syscall_entry) =
+            classify_ntdll_leaf_syscall_state(live_proc, clone, &ctx_bytes, modules);
+
         out.push(ThreadRecord {
             tid,
             virtual_tid,
@@ -2160,10 +2173,86 @@ fn walk_pss_threads(
             tls_slots,
             tls_expansion_slots,
             static_tls,
+            at_nt_syscall_ret,
+            at_nt_syscall_entry,
         });
     }
 
     Ok((out, excluded_stacks))
+}
+
+fn classify_ntdll_leaf_syscall_state(
+    live_proc: HANDLE,
+    clone: HANDLE,
+    ctx_bytes: &[u8],
+    modules: &[ModuleRecord],
+) -> (bool, Option<String>) {
+    let Ok(ctx) = ntcr_sys::AlignedContext::from_bytes(ctx_bytes) else {
+        return (false, None);
+    };
+    let rip = ctx.0.Rip;
+    let Some(nt_mod) = modules.iter().find(|m| m.basename_lower == "ntdll.dll") else {
+        return (false, None);
+    };
+    if nt_mod.base == 0 || rip < nt_mod.base || rip >= nt_mod.base.saturating_add(nt_mod.size) {
+        return (false, None);
+    }
+    if rip >= 2 {
+        let mut b3 = [0u8; 3];
+        if read_remote_exact(live_proc, rip - 2, &mut b3)
+            .or_else(|_| read_remote_exact(clone, rip - 2, &mut b3))
+            .is_ok()
+            && b3[0] == 0x0F
+            && b3[1] == 0x05
+            && b3[2] == 0xC3
+        {
+            return (true, None);
+        }
+    }
+    if nt_mod.named_exports.is_empty() {
+        return (false, None);
+    }
+    let rva = (rip - nt_mod.base) as u32;
+    let pos = nt_mod.named_exports.partition_point(|&(er, _)| er <= rva);
+    if pos == 0 {
+        return (false, None);
+    }
+    let exp_rva = nt_mod.named_exports[pos - 1].0;
+    let off = rva.saturating_sub(exp_rva) as usize;
+    if off > 0x20 {
+        return (false, None);
+    }
+    let mut chosen: Option<&str> = None;
+    let mut back = pos;
+    while back > 0 && nt_mod.named_exports[back - 1].0 == exp_rva {
+        let cand = nt_mod.named_exports[back - 1].1.as_str();
+        if cand.starts_with("Nt") {
+            chosen = Some(cand);
+            break;
+        }
+        if cand.starts_with("Zw") && chosen.is_none() {
+            chosen = Some(cand);
+        }
+        back -= 1;
+    }
+    let Some(sym_name) = chosen else {
+        return (false, None);
+    };
+    let mut stub = [0u8; 0x24];
+    let entry_va = nt_mod.base.saturating_add(exp_rva as u64);
+    if read_remote_exact(live_proc, entry_va, &mut stub)
+        .or_else(|_| read_remote_exact(clone, entry_va, &mut stub))
+        .is_err()
+    {
+        return (false, None);
+    }
+    if stub[..off].windows(3).any(|w| w == [0x48, 0x83, 0xEC] || w == [0x48, 0x81, 0xEC]) {
+        return (false, None);
+    }
+    if stub[off..].windows(3).any(|w| w == [0x0F, 0x05, 0xC3]) {
+        return (false, Some(sym_name.to_string()));
+    }
+    (false, None)
 }
 
 fn canonical_or_abs_capture_path(p: &Path) -> PathBuf {
@@ -3441,6 +3530,7 @@ pub(crate) fn preflight_inspect_migration_source(pid: u32) -> Result<MigrationSo
             tls_index_va: None,
             tls_template_len: 0,
             text_blake3: [0u8; 32],
+            named_exports: Vec::new(),
         });
     }
     let (os_version, os_build) = query_os_version();
@@ -3578,13 +3668,19 @@ pub(crate) fn capture_migration_round0_in_memory(pid: u32) -> Result<MigrationRo
                     .ok()
             });
             let file_size = fs::metadata(&rm.full_path).map(|m| m.len()).unwrap_or(0);
-            let text_blake3 =
-                ntcr_sys::inspect_remote_pe_reloc_metadata(h_proc.0, rm.base, rm.size)
-                    .or_else(|| {
-                        ntcr_sys::inspect_remote_pe_reloc_metadata(clone_handle, rm.base, rm.size)
-                    })
-                    .map(|m| m.text_blake3)
-                    .unwrap_or([0u8; 32]);
+            let reloc_meta =
+                ntcr_sys::inspect_remote_pe_reloc_metadata(h_proc.0, rm.base, rm.size).or_else(
+                    || ntcr_sys::inspect_remote_pe_reloc_metadata(clone_handle, rm.base, rm.size),
+                );
+            let text_blake3 = reloc_meta
+                .as_ref()
+                .map(|m| m.text_blake3)
+                .unwrap_or([0u8; 32]);
+            let named_exports = if tier == ModuleTier::Substrate {
+                reloc_meta.map(|m| m.named_exports).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             modules.push(ModuleRecord {
                 full_path: rm.full_path.clone(),
                 basename_lower,
@@ -3598,6 +3694,7 @@ pub(crate) fn capture_migration_round0_in_memory(pid: u32) -> Result<MigrationRo
                 tls_index_va: pe.as_ref().and_then(|p| p.tls_index_va),
                 tls_template_len: pe.as_ref().map(|p| p.tls_template_len).unwrap_or(0),
                 text_blake3,
+                named_exports,
             });
         }
 
@@ -4045,14 +4142,21 @@ pub(crate) fn freeze_and_capture_migration_cutover_in_memory(
                     .ok()
             });
             let file_size = fs::metadata(&rm.full_path).map(|m| m.len()).unwrap_or(0);
-            let text_blake3 = ntcr_sys::inspect_remote_pe_reloc_metadata(
+            let reloc_meta = ntcr_sys::inspect_remote_pe_reloc_metadata(
                 frozen_guard.h_proc.0,
                 rm.base,
                 rm.size,
             )
-            .or_else(|| ntcr_sys::inspect_remote_pe_reloc_metadata(clone_handle, rm.base, rm.size))
-            .map(|m| m.text_blake3)
-            .unwrap_or([0u8; 32]);
+            .or_else(|| ntcr_sys::inspect_remote_pe_reloc_metadata(clone_handle, rm.base, rm.size));
+            let text_blake3 = reloc_meta
+                .as_ref()
+                .map(|m| m.text_blake3)
+                .unwrap_or([0u8; 32]);
+            let named_exports = if tier == ModuleTier::Substrate {
+                reloc_meta.map(|m| m.named_exports).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             modules.push(ModuleRecord {
                 full_path: rm.full_path.clone(),
                 basename_lower,
@@ -4066,6 +4170,7 @@ pub(crate) fn freeze_and_capture_migration_cutover_in_memory(
                 tls_index_va: pe.as_ref().and_then(|p| p.tls_index_va),
                 tls_template_len: pe.as_ref().map(|p| p.tls_template_len).unwrap_or(0),
                 text_blake3,
+                named_exports,
             });
         }
 

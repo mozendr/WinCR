@@ -28,7 +28,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use std::os::windows::ffi::OsStrExt;
 use windows::core::{s, w, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
+use windows::Win32::Foundation::{
+    CloseHandle, SetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE, WIN32_ERROR,
+};
 use windows::Win32::Networking::WinSock::{WSAGetLastError, WSASetLastError, SOCKADDR};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetFileType, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
@@ -251,6 +253,26 @@ pub type ConnectExFn = unsafe extern "system" fn(
     *mut c_void,
 ) -> i32;
 
+#[link(name = "ntdll")]
+extern "system" {
+    fn RtlNtStatusToDosError(Status: i32) -> u32;
+}
+
+pub type Win32WaitOnAddressFn =
+    unsafe extern "system" fn(*const c_void, *const c_void, usize, u32) -> i32;
+pub type Win32GqcsFn =
+    unsafe extern "system" fn(*mut c_void, *mut u32, *mut usize, *mut *mut c_void, u32) -> i32;
+pub type Win32GqcsExFn = unsafe extern "system" fn(
+    *mut c_void,
+    *mut FileIoCompletionInformation,
+    u32,
+    *mut u32,
+    u32,
+    i32,
+) -> i32;
+pub type Win32ReadFileFn =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut u32, *mut c_void) -> i32;
+
 pub static ORIG_NT_CREATE_IOCP: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 pub static ORIG_NT_SET_IOCP: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 pub static ORIG_NT_REMOVE_IOCP: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
@@ -272,6 +294,13 @@ pub static ORIG_NT_SET_TIMER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 pub static ORIG_SET_WAITABLE_TIMER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 pub static ORIG_SET_WAITABLE_TIMER_EX: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 pub static ORIG_NT_READ_FILE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+pub static ORIG_WAIT_ON_ADDR_KBASE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+pub static ORIG_GQCS_KBASE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+pub static ORIG_GQCS_K32: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+pub static ORIG_GQCS_EX_KBASE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+pub static ORIG_GQCS_EX_K32: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+pub static ORIG_READ_FILE_KBASE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+pub static ORIG_READ_FILE_K32: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
 pub static ORIG_WSA_SOCKET_W: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 pub static ORIG_WS_SOCKET: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
@@ -745,6 +774,9 @@ pub unsafe extern "system" fn hook_rtl_wait_on_address(
     let _slot_guard = FutexSlotGuard(slot);
 
     loop {
+        if is_quiesce_requested() {
+            check_quiesce_barrier();
+        }
         if !futex_values_equal(address, compare_address, address_size).unwrap_or(false) {
             return 0;
         }
@@ -768,6 +800,38 @@ pub unsafe extern "system" fn hook_rtl_wait_on_address(
                 futex_update_waiter(idx, cur_tid, addr_u64);
             }
         }
+    }
+}
+
+pub unsafe extern "system" fn hook_wait_on_address(
+    address: *const c_void,
+    compare_address: *const c_void,
+    address_size: usize,
+    dw_milliseconds: u32,
+) -> i32 {
+    if !is_ledger_active() || is_in_reentrancy() {
+        let ptr = ORIG_WAIT_ON_ADDR_KBASE.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            let orig: Win32WaitOnAddressFn = std::mem::transmute(ptr);
+            return orig(address, compare_address, address_size, dw_milliseconds);
+        }
+    }
+    let mut rel: i64 = -((dw_milliseconds as i64).saturating_mul(10_000));
+    let to_ptr = if dw_milliseconds == 0xFFFF_FFFF {
+        null_mut()
+    } else {
+        &mut rel as *mut i64
+    };
+    let st = hook_rtl_wait_on_address(address, compare_address, address_size, to_ptr);
+    if st == 0 {
+        1
+    } else {
+        if st == STATUS_TIMEOUT_CODE {
+            SetLastError(WIN32_ERROR(1460));
+        } else {
+            SetLastError(WIN32_ERROR(RtlNtStatusToDosError(st)));
+        }
+        0
     }
 }
 
@@ -914,29 +978,88 @@ pub unsafe extern "system" fn hook_nt_remove_io_completion(
         );
     }
     check_quiesce_barrier();
-    let st = {
+    let st = (|| {
         let _wait_cnt = KernelWaitCounter::enter();
-        let mut pid_before = real_current_pid_fast();
-        loop {
-            let st = call_orig_nt_remove_iocp(
-                iocp_handle,
-                key_context,
-                apc_context,
-                io_status_block,
-                timeout,
-            );
-            if real_current_pid_fast() != pid_before {
-                pid_before = real_current_pid_fast();
-                if st != 0 {
-                    continue;
+        if !timeout.is_null() {
+            let raw_to = *timeout;
+            if raw_to >= 0 || raw_to >= -200_000 {
+                let mut pid_before = real_current_pid_fast();
+                loop {
+                    let st = call_orig_nt_remove_iocp(
+                        iocp_handle,
+                        key_context,
+                        apc_context,
+                        io_status_block,
+                        timeout,
+                    );
+                    if real_current_pid_fast() != pid_before {
+                        pid_before = real_current_pid_fast();
+                        if st != 0 && st != STATUS_TIMEOUT_CODE {
+                            continue;
+                        }
+                    }
+                    if st == 0 && !apc_context.is_null() {
+                        prune_completed_overlapped(*apc_context as u64);
+                    }
+                    return st;
                 }
             }
-            if st == 0 && !apc_context.is_null() {
-                prune_completed_overlapped(*apc_context as u64);
+            let mut rem_100ns = -raw_to;
+            let slice_100ns: i64 = 200_000;
+            while rem_100ns > 0 {
+                if is_quiesce_requested() {
+                    check_quiesce_barrier();
+                }
+                let step = rem_100ns.min(slice_100ns);
+                let mut rel = -step;
+                let pid_before = real_current_pid_fast();
+                let st = call_orig_nt_remove_iocp(
+                    iocp_handle,
+                    key_context,
+                    apc_context,
+                    io_status_block,
+                    &mut rel,
+                );
+                if real_current_pid_fast() != pid_before {
+                    continue;
+                }
+                if st == STATUS_TIMEOUT_CODE {
+                    rem_100ns -= step;
+                    continue;
+                }
+                if st == 0 && !apc_context.is_null() {
+                    prune_completed_overlapped(*apc_context as u64);
+                }
+                return st;
             }
-            break st;
+            STATUS_TIMEOUT_CODE
+        } else {
+            loop {
+                if is_quiesce_requested() {
+                    check_quiesce_barrier();
+                }
+                let mut rel: i64 = -200_000;
+                let pid_before = real_current_pid_fast();
+                let st = call_orig_nt_remove_iocp(
+                    iocp_handle,
+                    key_context,
+                    apc_context,
+                    io_status_block,
+                    &mut rel,
+                );
+                if real_current_pid_fast() != pid_before {
+                    continue;
+                }
+                if st == STATUS_TIMEOUT_CODE {
+                    continue;
+                }
+                if st == 0 && !apc_context.is_null() {
+                    prune_completed_overlapped(*apc_context as u64);
+                }
+                return st;
+            }
         }
-    };
+    })();
     check_quiesce_barrier();
     st
 }
@@ -960,36 +1083,223 @@ pub unsafe extern "system" fn hook_nt_remove_io_completion_ex(
         );
     }
     check_quiesce_barrier();
-    let st = {
+    let st = (|| {
         let _wait_cnt = KernelWaitCounter::enter();
-        let mut pid_before = real_current_pid_fast();
-        loop {
-            let st = call_orig_nt_remove_iocp_ex(
-                iocp_handle,
-                io_completion_info,
-                count,
-                num_entries_removed,
-                timeout,
-                alertable,
-            );
-            if real_current_pid_fast() != pid_before {
-                pid_before = real_current_pid_fast();
-                if st != 0 {
+        if !timeout.is_null() {
+            let raw_to = *timeout;
+            if raw_to >= 0 || raw_to >= -200_000 {
+                let mut pid_before = real_current_pid_fast();
+                loop {
+                    let st = call_orig_nt_remove_iocp_ex(
+                        iocp_handle,
+                        io_completion_info,
+                        count,
+                        num_entries_removed,
+                        timeout,
+                        alertable,
+                    );
+                    if real_current_pid_fast() != pid_before {
+                        pid_before = real_current_pid_fast();
+                        if st != 0 && st != STATUS_TIMEOUT_CODE {
+                            continue;
+                        }
+                    }
+                    if st == 0 && !io_completion_info.is_null() && !num_entries_removed.is_null() {
+                        let n = (*num_entries_removed as usize).min(count as usize);
+                        for i in 0..n {
+                            let entry = &*io_completion_info.add(i);
+                            prune_completed_overlapped(entry.ApcContext as u64);
+                        }
+                    }
+                    return st;
+                }
+            }
+            let mut rem_100ns = -raw_to;
+            let slice_100ns: i64 = 200_000;
+            while rem_100ns > 0 {
+                if is_quiesce_requested() {
+                    check_quiesce_barrier();
+                }
+                let step = rem_100ns.min(slice_100ns);
+                let mut rel = -step;
+                let pid_before = real_current_pid_fast();
+                let st = call_orig_nt_remove_iocp_ex(
+                    iocp_handle,
+                    io_completion_info,
+                    count,
+                    num_entries_removed,
+                    &mut rel,
+                    alertable,
+                );
+                if real_current_pid_fast() != pid_before {
                     continue;
                 }
-            }
-            if st == 0 && !io_completion_info.is_null() && !num_entries_removed.is_null() {
-                let n = (*num_entries_removed as usize).min(count as usize);
-                for i in 0..n {
-                    let entry = &*io_completion_info.add(i);
-                    prune_completed_overlapped(entry.ApcContext as u64);
+                if st == STATUS_TIMEOUT_CODE {
+                    rem_100ns -= step;
+                    continue;
                 }
+                if st == 0x0000_0101 {
+                    continue;
+                }
+                if st == 0 && !io_completion_info.is_null() && !num_entries_removed.is_null() {
+                    let n = (*num_entries_removed as usize).min(count as usize);
+                    for i in 0..n {
+                        let entry = &*io_completion_info.add(i);
+                        prune_completed_overlapped(entry.ApcContext as u64);
+                    }
+                }
+                return st;
             }
-            break st;
+            STATUS_TIMEOUT_CODE
+        } else {
+            loop {
+                if is_quiesce_requested() {
+                    check_quiesce_barrier();
+                }
+                let mut rel: i64 = -200_000;
+                let pid_before = real_current_pid_fast();
+                let st = call_orig_nt_remove_iocp_ex(
+                    iocp_handle,
+                    io_completion_info,
+                    count,
+                    num_entries_removed,
+                    &mut rel,
+                    alertable,
+                );
+                if real_current_pid_fast() != pid_before {
+                    continue;
+                }
+                if st == STATUS_TIMEOUT_CODE || st == 0x0000_0101 {
+                    continue;
+                }
+                if st == 0 && !io_completion_info.is_null() && !num_entries_removed.is_null() {
+                    let n = (*num_entries_removed as usize).min(count as usize);
+                    for i in 0..n {
+                        let entry = &*io_completion_info.add(i);
+                        prune_completed_overlapped(entry.ApcContext as u64);
+                    }
+                }
+                return st;
+            }
         }
-    };
+    })();
     check_quiesce_barrier();
     st
+}
+
+pub unsafe extern "system" fn hook_get_queued_completion_status(
+    completion_port: *mut c_void,
+    bytes_out: *mut u32,
+    key_out: *mut usize,
+    overlapped_out: *mut *mut c_void,
+    dw_milliseconds: u32,
+) -> i32 {
+    if !is_ledger_active()
+        || is_in_reentrancy()
+        || bytes_out.is_null()
+        || key_out.is_null()
+        || overlapped_out.is_null()
+    {
+        let ptr = ORIG_GQCS_KBASE.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            let orig: Win32GqcsFn = std::mem::transmute(ptr);
+            return orig(
+                completion_port,
+                bytes_out,
+                key_out,
+                overlapped_out,
+                dw_milliseconds,
+            );
+        }
+    }
+    let mut key: usize = 0;
+    let mut apc: usize = 0;
+    let mut iosb = IoStatusBlock::default();
+    let mut rel: i64 = -((dw_milliseconds as i64).saturating_mul(10_000));
+    let to_ptr = if dw_milliseconds == 0xFFFF_FFFF {
+        null_mut()
+    } else {
+        &mut rel as *mut i64
+    };
+    let st = hook_nt_remove_io_completion(completion_port, &mut key, &mut apc, &mut iosb, to_ptr);
+    if st != 0 {
+        *overlapped_out = null_mut();
+        if st == STATUS_TIMEOUT_CODE {
+            SetLastError(WIN32_ERROR(258));
+        } else if st == 0x0000_0080 {
+            SetLastError(WIN32_ERROR(735));
+        } else {
+            SetLastError(WIN32_ERROR(RtlNtStatusToDosError(st)));
+        }
+        return 0;
+    }
+    *bytes_out = iosb.Information as u32;
+    *key_out = key;
+    *overlapped_out = apc as *mut c_void;
+    let pkt_st = iosb.Status as i32;
+    if nt_ok(pkt_st) {
+        1
+    } else {
+        SetLastError(WIN32_ERROR(RtlNtStatusToDosError(pkt_st)));
+        0
+    }
+}
+
+pub unsafe extern "system" fn hook_get_queued_completion_status_ex(
+    completion_port: *mut c_void,
+    entries: *mut FileIoCompletionInformation,
+    count: u32,
+    num_entries_removed: *mut u32,
+    dw_milliseconds: u32,
+    b_alertable: i32,
+) -> i32 {
+    if !is_ledger_active()
+        || is_in_reentrancy()
+        || entries.is_null()
+        || num_entries_removed.is_null()
+        || count == 0
+    {
+        let ptr = ORIG_GQCS_EX_KBASE.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            let orig: Win32GqcsExFn = std::mem::transmute(ptr);
+            return orig(
+                completion_port,
+                entries,
+                count,
+                num_entries_removed,
+                dw_milliseconds,
+                b_alertable,
+            );
+        }
+    }
+    *num_entries_removed = 0;
+    let mut rel: i64 = -((dw_milliseconds as i64).saturating_mul(10_000));
+    let to_ptr = if dw_milliseconds == 0xFFFF_FFFF {
+        null_mut()
+    } else {
+        &mut rel as *mut i64
+    };
+    let st = hook_nt_remove_io_completion_ex(
+        completion_port,
+        entries,
+        count,
+        num_entries_removed,
+        to_ptr,
+        u8::from(b_alertable != 0),
+    );
+    if st != 0 {
+        if st == 0x0000_00C0 && b_alertable != 0 {
+            SetLastError(WIN32_ERROR(0xC0));
+        } else if st == STATUS_TIMEOUT_CODE {
+            SetLastError(WIN32_ERROR(258));
+        } else if st == 0x0000_0080 {
+            SetLastError(WIN32_ERROR(735));
+        } else {
+            SetLastError(WIN32_ERROR(RtlNtStatusToDosError(st)));
+        }
+        return 0;
+    }
+    1
 }
 
 pub fn record_iocp_association(file_handle: u64, port_handle: u64, key: u64) {
@@ -1510,6 +1820,84 @@ pub unsafe extern "system" fn hook_nt_read_file(
         byte_offset,
         key,
     )
+}
+
+pub unsafe extern "system" fn hook_win32_read_file(
+    file_handle: *mut c_void,
+    buffer: *mut c_void,
+    bytes_to_read: u32,
+    bytes_read_out: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    let orig_ptr = ORIG_READ_FILE_KBASE.load(Ordering::Acquire);
+    if !is_ledger_active()
+        || is_in_reentrancy()
+        || !overlapped.is_null()
+        || bytes_to_read == 0
+        || file_handle.is_null()
+        || orig_ptr.is_null()
+    {
+        if !orig_ptr.is_null() {
+            let orig: Win32ReadFileFn = std::mem::transmute(orig_ptr);
+            return orig(file_handle, buffer, bytes_to_read, bytes_read_out, overlapped);
+        }
+        return 0;
+    }
+    let is_sync_byte_pipe = {
+        let _g = ReentrancyGuard::force_enter();
+        let h = HANDLE(file_handle);
+        if GetFileType(h) != FILE_TYPE_PIPE {
+            false
+        } else {
+            let mut pflags = windows::Win32::System::Pipes::NAMED_PIPE_MODE(0);
+            if GetNamedPipeInfo(h, Some(&mut pflags), None, None, None).is_err()
+                || (pflags.0 & 0x0004) != 0
+            {
+                false
+            } else {
+                let mut fmode = FileModeInformation::default();
+                let mut iosb = IoStatusBlock::default();
+                let mst = NtQueryInformationFile(
+                    file_handle,
+                    &mut iosb,
+                    &mut fmode as *mut _ as *mut c_void,
+                    std::mem::size_of::<FileModeInformation>() as u32,
+                    16,
+                );
+                nt_ok(mst) && (fmode.Mode & 0x0000_0030) != 0
+            }
+        }
+    };
+    if is_sync_byte_pipe && !crate::ledger::ORIG_NT_DELAY_EXEC.load(Ordering::Acquire).is_null() {
+        loop {
+            check_quiesce_barrier();
+            let ready = {
+                let _g = ReentrancyGuard::force_enter();
+                let mut avail = 0u32;
+                match PeekNamedPipe(HANDLE(file_handle), None, 0, None, Some(&mut avail), None) {
+                    Ok(()) => avail > 0,
+                    Err(_) => true,
+                }
+            };
+            if ready {
+                if is_quiesce_requested() {
+                    check_quiesce_barrier();
+                    continue;
+                }
+                break;
+            }
+            {
+                let _wait_cnt = KernelWaitCounter::enter();
+                if !is_quiesce_requested() {
+                    let mut rel_3ms: i64 = -30_000;
+                    let _ = crate::ledger::call_orig_nt_delay_exec(0, &mut rel_3ms);
+                }
+            }
+            check_quiesce_barrier();
+        }
+    }
+    let orig: Win32ReadFileFn = std::mem::transmute(orig_ptr);
+    orig(file_handle, buffer, bytes_to_read, bytes_read_out, overlapped)
 }
 
 fn register_new_socket(handle_value: u64, af: i32, sock_type: i32, protocol: i32, wsa_flags: u32) {

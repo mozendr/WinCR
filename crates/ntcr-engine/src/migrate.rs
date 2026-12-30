@@ -28,7 +28,7 @@ use ntcr_ipc::{
     ENV_STRICT_FIDELITY, ENV_TCP_RECONNECT_INLINE, ENV_VIRTUAL_PID, ENV_WORKSPACE_ROOT,
 };
 use ntcr_sys::{
-    inspect_local_pe_reloc_metadata, nt_ok, query_os_version, query_peb_address, query_teb_address,
+    inspect_local_pe_reloc_metadata, nt_ok, query_peb_address, query_teb_address,
     AlignedContext, AutoHandle, NtMapViewOfSection,
 };
 use serde::{Deserialize, Serialize};
@@ -106,6 +106,8 @@ pub struct MigrationRelocSummary {
     pub iat_slots_preserved: usize,
     pub delay_iat_slots_handled: usize,
     pub export_fn_ptrs_relocated: usize,
+    #[serde(default)]
+    pub cross_build_exports_rebound: usize,
 }
 
 impl From<&InprocFidelityReport> for MigrationRelocSummary {
@@ -118,6 +120,7 @@ impl From<&InprocFidelityReport> for MigrationRelocSummary {
             iat_slots_preserved: r.iat_slots_preserved,
             delay_iat_slots_handled: r.delay_iat_slots_handled,
             export_fn_ptrs_relocated: r.export_fn_ptrs_relocated,
+            cross_build_exports_rebound: r.cross_build_exports_rebound,
         }
     }
 }
@@ -134,6 +137,7 @@ pub struct MigrateSendOptions {
     pub tcp_proxy_token: Option<String>,
     pub portable_cuda_ptx: bool,
     pub simulate_substrate_shift_delta: Option<i64>,
+    pub simulate_cross_build_substrates: bool,
     pub simulate_abort_before_commit: bool,
 }
 
@@ -150,6 +154,7 @@ impl MigrateSendOptions {
             tcp_proxy_token: None,
             portable_cuda_ptx: true,
             simulate_substrate_shift_delta: None,
+            simulate_cross_build_substrates: false,
             simulate_abort_before_commit: false,
         }
     }
@@ -734,6 +739,9 @@ unsafe fn inject_synthetic_substrate_shift(
                 let local_base = local_stack.as_ptr() as u64;
                 let mut uctx = ctx.0;
                 uctx.Rsp = local_base + (rsp0 - low);
+                if uctx.Rbp >= low && uctx.Rbp <= high {
+                    uctx.Rbp = local_base + (uctx.Rbp - low);
+                }
                 let local_high = local_base + (high - low);
 
                 for _ in 0..256 {
@@ -769,6 +777,12 @@ unsafe fn inject_synthetic_substrate_shift(
                         &mut est,
                         null_mut(),
                     );
+                    if uctx.Rsp >= low && uctx.Rsp <= high {
+                        uctx.Rsp = local_base + (uctx.Rsp - low);
+                    }
+                    if uctx.Rbp >= low && uctx.Rbp <= high {
+                        uctx.Rbp = local_base + (uctx.Rbp - low);
+                    }
                     let next_rsp = uctx.Rsp;
                     if next_rsp <= cur_rsp || next_rsp > local_high {
                         break;
@@ -779,6 +793,41 @@ unsafe fn inject_synthetic_substrate_shift(
                         if *(local_slot as *const u64) == raw_caller {
                             stack_slots_to_shift.push(low + (local_slot - local_base));
                         }
+                    }
+                }
+
+                let mut root_targets: Vec<(u64, u64)> = Vec::new();
+                if let Ok(k32) = windows::Win32::System::LibraryLoader::GetModuleHandleW(
+                    windows::core::w!("kernel32.dll"),
+                ) {
+                    if let Some(p) = windows::Win32::System::LibraryLoader::GetProcAddress(
+                        k32,
+                        windows::core::s!("BaseThreadInitThunk"),
+                    ) {
+                        let s = p as usize as u64;
+                        root_targets.push((s, s + 0x80));
+                    }
+                }
+                if let Ok(nt) = windows::Win32::System::LibraryLoader::GetModuleHandleW(
+                    windows::core::w!("ntdll.dll"),
+                ) {
+                    if let Some(p) = windows::Win32::System::LibraryLoader::GetProcAddress(
+                        nt,
+                        windows::core::s!("RtlUserThreadStart"),
+                    ) {
+                        let s = p as usize as u64;
+                        root_targets.push((s, s + 0xA0));
+                    }
+                }
+                if !root_targets.is_empty() {
+                    let tail_start = stack_len.saturating_sub(0x800) & !7;
+                    let mut off = tail_start;
+                    while off + 8 <= stack_len {
+                        let q = u64::from_le_bytes(local_stack[off..off + 8].try_into().unwrap());
+                        if root_targets.iter().any(|&(rs, re)| q >= rs && q < re) {
+                            stack_slots_to_shift.push(low + off as u64);
+                        }
+                        off += 8;
                     }
                 }
             }
@@ -829,6 +878,138 @@ unsafe fn inject_synthetic_substrate_shift(
     }
 }
 
+unsafe fn inject_synthetic_cross_build_substrates(
+    metadata: &mut ImageMetadata,
+    non_image_private_allocs: &mut [WirePrivateAlloc],
+    image_data_payload: &mut [u8],
+    final_dirty_pages: &mut [ntcr_format::DirtyPageInput],
+) {
+    let base_delta: i64 = 0x0000_0001_4000_0000;
+    metadata.manifest.os_build = metadata.manifest.os_build.saturating_sub(200).max(19045);
+    let mut exp_remap: HashMap<u64, u64> = HashMap::new();
+    let mut root_thunks: Vec<(u64, u64, u64)> = Vec::new();
+
+    for m in &mut metadata.modules {
+        if m.tier != ModuleTier::Substrate || m.base == 0 || m.size == 0 {
+            continue;
+        }
+        let live_base = m.base;
+        let fake_base = (live_base as i64 - base_delta) as u64;
+        m.text_blake3[0] ^= 0xFF;
+        m.text_blake3[15] ^= 0xA5;
+        let mut rva_jitter_by_old: HashMap<u32, u32> = HashMap::new();
+        for (idx, (rva, sname)) in m.named_exports.iter_mut().enumerate() {
+            let old_rva = *rva;
+            let jitter = *rva_jitter_by_old
+                .entry(old_rva)
+                .or_insert_with(|| (((idx as u32 % 9) + 1) * 0x20) + 0x100);
+            let fake_rva = old_rva.saturating_add(jitter);
+            let live_va = live_base.saturating_add(old_rva as u64);
+            let fake_va = fake_base.saturating_add(fake_rva as u64);
+            exp_remap.insert(live_va, fake_va);
+            if sname == "BaseThreadInitThunk" || sname == "RtlUserThreadStart" {
+                root_thunks.push((live_va, live_va + 0xA0, fake_va));
+            }
+            *rva = fake_rva;
+        }
+        m.named_exports
+            .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        m.size = m.size.saturating_add(0x4000);
+        m.base = fake_base;
+    }
+
+    if exp_remap.is_empty() {
+        return;
+    }
+
+    let stack_bases: HashSet<u64> = metadata
+        .threads
+        .iter()
+        .filter_map(|t| (t.deallocation_stack != 0).then_some(t.deallocation_stack))
+        .collect();
+
+    for chunk in image_data_payload.chunks_exact_mut(8) {
+        let v = u64::from_le_bytes(chunk.try_into().unwrap());
+        if let Some(&fv) = exp_remap.get(&v) {
+            chunk.copy_from_slice(&fv.to_le_bytes());
+        }
+    }
+    for dp in final_dirty_pages.iter_mut() {
+        for chunk in dp.bytes.chunks_exact_mut(8) {
+            let v = u64::from_le_bytes(chunk.try_into().unwrap());
+            if let Some(&fv) = exp_remap.get(&v) {
+                chunk.copy_from_slice(&fv.to_le_bytes());
+            }
+        }
+    }
+    for pa in non_image_private_allocs.iter_mut() {
+        if stack_bases.contains(&pa.allocation_base) {
+            continue;
+        }
+        for sp in &mut pa.committed_spans {
+            for chunk in sp.bytes.chunks_exact_mut(8) {
+                let v = u64::from_le_bytes(chunk.try_into().unwrap());
+                if let Some(&fv) = exp_remap.get(&v) {
+                    chunk.copy_from_slice(&fv.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    for tr in &mut metadata.threads {
+        let Ok(mut ctx) = AlignedContext::from_bytes(&tr.context_bytes) else {
+            continue;
+        };
+        let fix_reg = |r: &mut u64| {
+            if let Some(&fv) = exp_remap.get(r) {
+                *r = fv;
+            }
+        };
+        fix_reg(&mut ctx.0.Rax);
+        fix_reg(&mut ctx.0.Rcx);
+        fix_reg(&mut ctx.0.Rdx);
+        fix_reg(&mut ctx.0.Rbx);
+        fix_reg(&mut ctx.0.Rbp);
+        fix_reg(&mut ctx.0.Rsi);
+        fix_reg(&mut ctx.0.Rdi);
+        fix_reg(&mut ctx.0.R8);
+        fix_reg(&mut ctx.0.R9);
+        fix_reg(&mut ctx.0.R10);
+        fix_reg(&mut ctx.0.R11);
+        fix_reg(&mut ctx.0.R12);
+        fix_reg(&mut ctx.0.R13);
+        fix_reg(&mut ctx.0.R14);
+        fix_reg(&mut ctx.0.R15);
+        tr.context_bytes = ctx.to_bytes();
+
+        if tr.stack_base > ctx.0.Rsp && !root_thunks.is_empty() {
+            let tail_low = tr.stack_base.saturating_sub(0x800).max(ctx.0.Rsp & !7);
+            let tail_high = tr.stack_base;
+            for pa in non_image_private_allocs.iter_mut() {
+                for sp in &mut pa.committed_spans {
+                    let sp_s = sp.base;
+                    let sp_e = sp.base.saturating_add(sp.bytes.len() as u64);
+                    let ov_s = sp_s.max(tail_low) & !7;
+                    let ov_e = sp_e.min(tail_high) & !7;
+                    let mut va = ov_s;
+                    while va + 8 <= ov_e {
+                        let rel = (va - sp_s) as usize;
+                        let q = u64::from_le_bytes(sp.bytes[rel..rel + 8].try_into().unwrap());
+                        for &(rs, re, fake_entry) in &root_thunks {
+                            if q >= rs && q < re {
+                                let new_q = fake_entry + (q - rs);
+                                sp.bytes[rel..rel + 8].copy_from_slice(&new_q.to_le_bytes());
+                                break;
+                            }
+                        }
+                        va += 8;
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn migrate_process_live(opts: &MigrateSendOptions) -> Result<MigrateSendReceipt> {
     let t0 = Instant::now();
     let dest_sa = parse_socket_addr_spec(&opts.dest_addr)?;
@@ -854,7 +1035,10 @@ pub fn migrate_process_live(opts: &MigrateSendOptions) -> Result<MigrateSendRece
 
     let mut wire_bytes: u64 = 0;
 
-    let preflight = preflight_inspect_migration_source(opts.pid)?;
+    let mut preflight = preflight_inspect_migration_source(opts.pid)?;
+    if opts.simulate_cross_build_substrates {
+        preflight.os_build = preflight.os_build.saturating_sub(200).max(19045);
+    }
     wire_bytes += write_wire_msg(
         &mut stream,
         &MigrationWireMsg::Hello {
@@ -1163,6 +1347,16 @@ pub fn migrate_process_live(opts: &MigrateSendOptions) -> Result<MigrateSendRece
                 &mut wire_priv_allocs,
                 &mut cut.image_data_payload,
                 delta,
+            );
+        }
+    }
+    if opts.simulate_cross_build_substrates {
+        unsafe {
+            inject_synthetic_cross_build_substrates(
+                &mut cut.metadata,
+                &mut wire_priv_allocs,
+                &mut cut.image_data_payload,
+                &mut cut.final_dirty_pages,
             );
         }
     }
@@ -1545,6 +1739,7 @@ fn migrated_child_ranges_collide(
     metadata: &ImageMetadata,
     non_image_private_allocs: &[WirePrivateAlloc],
     force_rebase_app_modules: bool,
+    allow_image_rebase_on_overlap: bool,
 ) -> bool {
     let peb = query_peb_address(child.h_process).unwrap_or(0);
     let teb = query_teb_address(child.h_thread).unwrap_or(0);
@@ -1614,7 +1809,7 @@ fn migrated_child_ranges_collide(
             }
         }
     }
-    if !force_rebase_app_modules {
+    if !force_rebase_app_modules && !allow_image_rebase_on_overlap {
         for m in &metadata.modules {
             if m.tier == ModuleTier::RuntimeOrApp && m.base != 0 && m.size != 0 {
                 if overlaps(m.base, m.base + m.size) {
@@ -1692,14 +1887,7 @@ fn handle_incoming_migration_stream(
                     );
                     bail!("unsupported architecture {arch}");
                 }
-                let (_, host_build) = query_os_version();
-                if os_build != 0 && host_build != 0 && os_build != host_build {
-                    let reason = format!(
-                        "Windows OS build mismatch: source {os_build} != destination {host_build}"
-                    );
-                    let _ = write_wire_msg(&mut stream, &MigrationWireMsg::HelloReject { reason: reason.clone() });
-                    bail!("{reason}");
-                }
+                let _ = os_build;
                 match resolve_destination_exe_and_modules(
                     opts,
                     &exe_path,
@@ -2231,7 +2419,7 @@ fn handle_incoming_migration_stream(
         };
 
         let mut chosen_child: Option<SuspendedChild> = None;
-        for _ in 0..16 {
+        for attempt in 0..16 {
             let cand = spawn_suspended_cet_off(&spawn_opts, true)?;
             if !migrated_child_ranges_collide(
                 &cand,
@@ -2239,6 +2427,7 @@ fn handle_incoming_migration_stream(
                 &metadata,
                 &non_image_private_allocs,
                 opts.force_rebase_app_modules,
+                attempt >= 4,
             ) {
                 chosen_child = Some(cand);
                 break;
@@ -2668,6 +2857,9 @@ fn handle_incoming_migration_stream(
             unsafe {
                 let _ = TerminateProcess(child.h_process, 1);
             }
+            if let Some(ref cb_err) = inproc_rep.cross_build_error {
+                bail!("destination cross-build relocation failed before activation: {cb_err}");
+            }
             if let Some(ref gpu_err) = inproc_rep.gpu_restore_error {
                 bail!("destination CUDA restore failed before activation: {gpu_err}");
             }
@@ -2678,6 +2870,12 @@ fn handle_incoming_migration_stream(
             );
         }
 
+        if let Some(ref cb_err) = inproc_rep.cross_build_error {
+            unsafe {
+                let _ = TerminateProcess(child.h_process, 1);
+            }
+            bail!("destination cross-build relocation failed: {cb_err}");
+        }
         if let Some(ref gpu_err) = inproc_rep.gpu_restore_error {
             unsafe {
                 let _ = TerminateProcess(child.h_process, 1);

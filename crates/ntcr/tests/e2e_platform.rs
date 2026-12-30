@@ -3201,9 +3201,9 @@ fn core_cuda_vmm_hibernation_incremental_skip_and_fail_closed() {
     let state_dptr = p1_json["state_dptr"].as_u64().unwrap();
     let desc_dptr = p1_json["desc_dptr"].as_u64().unwrap();
     let meta_dptr = p1_json["meta_dptr"].as_u64().unwrap();
-    assert!((0x0000_000C_0000_0000..0x0000_0010_0000_0000).contains(&weights_dptr));
-    assert!((0x0000_000C_0000_0000..0x0000_0010_0000_0000).contains(&state_dptr));
-    assert!((0x0000_000C_0000_0000..0x0000_0010_0000_0000).contains(&desc_dptr));
+    assert!((ntcr_format::CUDA_VMM_ARENA_BASE..ntcr_format::CUDA_VMM_ARENA_END).contains(&weights_dptr));
+    assert!((ntcr_format::CUDA_VMM_ARENA_BASE..ntcr_format::CUDA_VMM_ARENA_END).contains(&state_dptr));
+    assert!((ntcr_format::CUDA_VMM_ARENA_BASE..ntcr_format::CUDA_VMM_ARENA_END).contains(&desc_dptr));
     assert_eq!(meta_dptr - desc_dptr, 256);
 
     let base_ckpt = tmp.path().join("cuda_base.ntcr");
@@ -4324,4 +4324,148 @@ fn core_live_migration_cuda_ptx_round0_sealed_weights_and_cutover_delta() {
     assert_eq!(done_v["max_ulp"].as_u64(), Some(0));
     assert_eq!(done_v["post_seal_write_rejected"].as_bool(), Some(true));
     assert_eq!(done_v["cpu_ref_match"].as_bool(), Some(true));
+}
+
+#[test]
+fn core_live_migration_cross_build_substrate_exports_and_win32_boundary_park() {
+    use ntcr_engine::migrate::{
+        migrate_process_live, start_migrate_receiver_once, MigrateRecvOptions, MigrateSendOptions,
+    };
+
+    let py_exe_buf = python_exe_path();
+    let py_exe = py_exe_buf.as_path();
+    let dll = runtime_dll_path();
+    let tmp = TempDir::new().unwrap();
+    let src_ws = tmp.path().join("cb_src_ws");
+    let dst_ws = tmp.path().join("cb_dst_ws");
+    fs::create_dir_all(&src_ws).unwrap();
+    fs::create_dir_all(&dst_ws).unwrap();
+
+    let script_code = [
+        "import ctypes, json, pathlib, threading, time",
+        "k32 = ctypes.windll.kernel32",
+        "k32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]",
+        "k32.GetModuleHandleW.restype = ctypes.c_void_p",
+        "k32.GetProcAddress.argtypes = [ctypes.c_void_p, ctypes.c_char_p]",
+        "k32.GetProcAddress.restype = ctypes.c_void_p",
+        "k32.LoadLibraryW.argtypes = [ctypes.c_wchar_p]",
+        "k32.LoadLibraryW.restype = ctypes.c_void_p",
+        "h_k32 = k32.GetModuleHandleW('kernel32.dll')",
+        "h_bcp = k32.LoadLibraryW('bcryptprimitives.dll')",
+        "raw_tick = int(k32.GetProcAddress(h_k32, b'GetTickCount64'))",
+        "raw_prng = int(k32.GetProcAddress(h_bcp, b'ProcessPrng'))",
+        "holder = (ctypes.c_uint64 * 3)(raw_tick, raw_prng, 0)",
+        "init_pid = int(k32.GetCurrentProcessId())",
+        "state = {'beats': 0, 'stop': False, 'worker_pid': 0}",
+        "def bg():",
+        "    while not state['stop']:",
+        "        state['beats'] += 1",
+        "        holder[2] = state['beats']",
+        "        time.sleep(0.012)",
+        "    state['worker_pid'] = int(k32.GetCurrentProcessId())",
+        "th = threading.Thread(target=bg)",
+        "th.start()",
+        "while state['beats'] < 3:",
+        "    time.sleep(0.01)",
+        "pathlib.Path('cb.ready').write_text(str(init_pid))",
+        "while not pathlib.Path('cb.go').exists():",
+        "    time.sleep(0.015)",
+        "state['stop'] = True",
+        "th.join(timeout=5.0)",
+        "tick_fn = ctypes.WINFUNCTYPE(ctypes.c_uint64)(int(holder[0]))",
+        "prng_fn = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t)(int(holder[1]))",
+        "rnd = (ctypes.c_ubyte * 16)()",
+        "prng_rc = int(prng_fn(rnd, 16))",
+        "tick_val = int(tick_fn())",
+        "out = {",
+        "    'init_pid': init_pid,",
+        "    'final_pid': int(k32.GetCurrentProcessId()),",
+        "    'worker_pid': state['worker_pid'],",
+        "    'tick_ok': tick_val > 0,",
+        "    'prng_ok': (prng_rc != 0 and any(int(b) != 0 for b in rnd)),",
+        "    'beats': state['beats'],",
+        "}",
+        "pathlib.Path('cb_done.tmp').write_text(json.dumps(out))",
+        "pathlib.Path('cb_done.tmp').replace('cb_done.json')",
+    ]
+    .join("\n");
+    fs::write(src_ws.join("cb_worker.py"), &script_code).unwrap();
+    fs::write(dst_ws.join("cb_worker.py"), &script_code).unwrap();
+
+    let (launch_rec, h_src) = launch_instrumented(
+        py_exe,
+        &["-u".into(), "cb_worker.py".into()],
+        Some(&src_ws),
+        &[],
+        &dll,
+        Some(windows::Win32::Foundation::HANDLE::default()),
+        None,
+    )
+    .unwrap();
+
+    let tw = Instant::now();
+    while !src_ws.join("cb.ready").exists() {
+        assert!(tw.elapsed() < Duration::from_secs(15));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    let mut recv_opts = MigrateRecvOptions::basic("127.0.0.1:0".into(), dll.clone());
+    recv_opts.auth_token = Some("cb-key-01".into());
+    recv_opts.workspace_root = Some(dst_ws.clone());
+    recv_opts.strict_fidelity = true;
+    recv_opts.force_rebase_app_modules = true;
+    recv_opts.stdout_log = Some(tmp.path().join("cb_dst.log"));
+    recv_opts.stderr_log = recv_opts.stdout_log.clone();
+    let (recv_addr, recv_join) = start_migrate_receiver_once(recv_opts).unwrap();
+
+    let mut send_opts = MigrateSendOptions::basic(launch_rec.pid, recv_addr.to_string());
+    send_opts.auth_token = Some("cb-key-01".into());
+    send_opts.max_rounds = 1;
+    send_opts.interval_ms = 20;
+    send_opts.simulate_cross_build_substrates = true;
+    let send_rec = migrate_process_live(&send_opts).unwrap();
+    let recv_rec = recv_join.join().unwrap().unwrap();
+
+    assert!(send_rec.committed);
+    assert!(recv_rec.committed);
+    let dest_pid = send_rec.dest_pid.unwrap();
+    assert_ne!(dest_pid, launch_rec.pid);
+    assert!(send_rec.relocation_summary.substrate_modules_shifted > 0);
+    assert!(
+        send_rec.relocation_summary.cross_build_exports_rebound > 0,
+        "expected cross-build named export rebinding to update jittered OS export pointers"
+    );
+    assert!(
+        send_rec.relocation_summary.substrate_return_slots_relocated > 0,
+        "expected cross-build thread root return slot to be rebound to exit thunk"
+    );
+
+    unsafe {
+        let w_src = WaitForSingleObject(h_src, 3_000);
+        assert_eq!(w_src, WAIT_OBJECT_0);
+        let _ = CloseHandle(h_src);
+    }
+
+    fs::write(dst_ws.join("cb.go"), b"1").unwrap();
+    let td = Instant::now();
+    let done_v: Value = loop {
+        if let Ok(txt) = fs::read_to_string(dst_ws.join("cb_done.json")) {
+            if !txt.trim().is_empty() {
+                if let Ok(v) = serde_json::from_str(&txt) {
+                    break v;
+                }
+            }
+        }
+        assert!(
+            td.elapsed() < Duration::from_secs(15),
+            "cross-build migrated process did not produce cb_done.json; log={}",
+            fs::read_to_string(tmp.path().join("cb_dst.log")).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(done_v["init_pid"].as_u64(), Some(launch_rec.pid as u64));
+    assert_eq!(done_v["final_pid"].as_u64(), Some(dest_pid as u64));
+    assert_eq!(done_v["worker_pid"].as_u64(), Some(dest_pid as u64));
+    assert_eq!(done_v["tick_ok"].as_bool(), Some(true));
+    assert_eq!(done_v["prng_ok"].as_bool(), Some(true));
 }

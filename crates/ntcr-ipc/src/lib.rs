@@ -329,6 +329,10 @@ pub struct InprocFidelityReport {
     #[serde(default)]
     pub export_fn_ptrs_relocated: usize,
     #[serde(default)]
+    pub cross_build_exports_rebound: usize,
+    #[serde(default)]
+    pub cross_build_error: Option<String>,
+    #[serde(default)]
     pub restored_listen_ports: Vec<u16>,
 }
 

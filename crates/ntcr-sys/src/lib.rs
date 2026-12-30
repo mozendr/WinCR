@@ -1160,6 +1160,8 @@ pub struct PeRelocInspection {
     pub text_vsize: u32,
     pub text_blake3: [u8; 32],
     pub export_fn_rvas: Vec<u32>,
+    pub named_exports: Vec<(u32, String)>,
+    pub forwarded_exports: Vec<(String, String)>,
     pub primary_iat_rva: u32,
     pub primary_iat_size: u32,
     pub delay_imports: Vec<DelayImportDescriptorInfo>,
@@ -1350,15 +1352,85 @@ fn parse_pe_reloc_inspection_from_bytes(mod_base: u64, image: &[u8]) -> Option<P
     code_sections.dedup();
 
     let mut export_fn_rvas = Vec::new();
+    let mut named_exports = Vec::new();
+    let mut forwarded_exports = Vec::new();
     if exp_rva != 0 && exp_sz >= 40 && (exp_rva as usize) + 40 <= image.len() {
         let e = exp_rva as usize;
+        let ordinal_base =
+            u32::from_le_bytes([image[e + 16], image[e + 17], image[e + 18], image[e + 19]]);
         let n_funcs =
             u32::from_le_bytes([image[e + 20], image[e + 21], image[e + 22], image[e + 23]])
+                as usize;
+        let n_names =
+            u32::from_le_bytes([image[e + 24], image[e + 25], image[e + 26], image[e + 27]])
                 as usize;
         let funcs_rva =
             u32::from_le_bytes([image[e + 28], image[e + 29], image[e + 30], image[e + 31]])
                 as usize;
+        let names_rva =
+            u32::from_le_bytes([image[e + 32], image[e + 33], image[e + 34], image[e + 35]])
+                as usize;
+        let ords_rva =
+            u32::from_le_bytes([image[e + 36], image[e + 37], image[e + 38], image[e + 39]])
+                as usize;
+        let read_cstr = |off: usize| -> Option<String> {
+            if off == 0 || off >= image.len() {
+                return None;
+            }
+            let mut end = off;
+            while end < image.len() && end - off < 260 && image[end] != 0 {
+                end += 1;
+            }
+            if end == off || end - off >= 260 {
+                return None;
+            }
+            std::str::from_utf8(&image[off..end])
+                .ok()
+                .map(|s| s.to_string())
+        };
         if funcs_rva != 0 && n_funcs <= 131_072 && funcs_rva + n_funcs * 4 <= image.len() {
+            let mut has_name = vec![false; n_funcs];
+            if names_rva != 0
+                && ords_rva != 0
+                && n_names <= 131_072
+                && names_rva + n_names * 4 <= image.len()
+                && ords_rva + n_names * 2 <= image.len()
+            {
+                for ni in 0..n_names {
+                    let noff = names_rva + ni * 4;
+                    let nrva = u32::from_le_bytes([
+                        image[noff],
+                        image[noff + 1],
+                        image[noff + 2],
+                        image[noff + 3],
+                    ]) as usize;
+                    let ooff = ords_rva + ni * 2;
+                    let ord_idx = u16::from_le_bytes([image[ooff], image[ooff + 1]]) as usize;
+                    if ord_idx >= n_funcs {
+                        continue;
+                    }
+                    let Some(sym_name) = read_cstr(nrva) else {
+                        continue;
+                    };
+                    has_name[ord_idx] = true;
+                    let foff = funcs_rva + ord_idx * 4;
+                    let rva = u32::from_le_bytes([
+                        image[foff],
+                        image[foff + 1],
+                        image[foff + 2],
+                        image[foff + 3],
+                    ]);
+                    if rva == 0 {
+                        continue;
+                    }
+                    let is_fwd = rva >= exp_rva && rva < exp_rva.saturating_add(exp_sz);
+                    if !is_fwd {
+                        named_exports.push((rva, sym_name));
+                    } else if let Some(fwd_target) = read_cstr(rva as usize) {
+                        forwarded_exports.push((sym_name, fwd_target));
+                    }
+                }
+            }
             for fi in 0..n_funcs {
                 let foff = funcs_rva + fi * 4;
                 let rva = u32::from_le_bytes([
@@ -1367,15 +1439,30 @@ fn parse_pe_reloc_inspection_from_bytes(mod_base: u64, image: &[u8]) -> Option<P
                     image[foff + 2],
                     image[foff + 3],
                 ]);
+                if rva == 0 {
+                    continue;
+                }
                 let is_fwd = rva >= exp_rva && rva < exp_rva.saturating_add(exp_sz);
-                if rva != 0 && !is_fwd {
-                    export_fn_rvas.insert(
-                        export_fn_rvas.binary_search(&rva).unwrap_or_else(|p| p),
-                        rva,
-                    );
+                if !is_fwd {
+                    export_fn_rvas.push(rva);
+                    if !has_name[fi] {
+                        named_exports.push((
+                            rva,
+                            format!("#{}", ordinal_base.wrapping_add(fi as u32)),
+                        ));
+                    }
+                } else if !has_name[fi] {
+                    if let Some(fwd_target) = read_cstr(rva as usize) {
+                        forwarded_exports.push((
+                            format!("#{}", ordinal_base.wrapping_add(fi as u32)),
+                            fwd_target,
+                        ));
+                    }
                 }
             }
+            export_fn_rvas.sort_unstable();
             export_fn_rvas.dedup();
+            named_exports.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         }
     }
 
@@ -1466,6 +1553,8 @@ fn parse_pe_reloc_inspection_from_bytes(mod_base: u64, image: &[u8]) -> Option<P
         text_vsize,
         text_blake3,
         export_fn_rvas,
+        named_exports,
+        forwarded_exports,
         primary_iat_rva,
         primary_iat_size,
         delay_imports,

@@ -1,8 +1,8 @@
 use crate::arena::{
     install_bootstrap_chunks, install_frozen_heap_metadata, record_mirror_mapped_range,
-    refresh_virtual_pid_from_env, register_known_process_heap, register_rebased_modules,
-    register_restored_cow_extents, register_restored_stack_ranges, ReentrancyGuard,
-    RuntimeInitMode,
+    refresh_virtual_pid_from_env, register_cross_build_export_remaps, register_known_process_heap,
+    register_rebased_modules, register_restored_cow_extents, register_restored_stack_ranges,
+    ReentrancyGuard, RuntimeInitMode,
 };
 use crate::control::start_control_server;
 use crate::guard_hooks::{reinit_guard_post_restore, WsConnectFn, ORIG_WS_CONNECT};
@@ -122,11 +122,107 @@ struct KnonvolatileContextPointers {
 
 #[derive(Clone)]
 struct ShiftedSubstrateMod {
+    basename_lower: String,
     old_base: u64,
     old_end: u64,
     fresh_base: u64,
     delta: i64,
+    same_binary: bool,
     export_fn_rvas: Vec<u32>,
+    export_va_map: Vec<(u64, u64)>,
+    saved_named_exports: Vec<(u32, String)>,
+}
+
+struct FreshSubstrateExports {
+    direct: HashMap<String, u64>,
+    forwarded: HashMap<String, String>,
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn rust_restored_main_thread_exit(code: u32) -> ! {
+    std::process::exit(code as i32)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn rust_restored_worker_thread_exit(code: u32) -> ! {
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtTerminateThread(ThreadHandle: *mut c_void, ExitStatus: i32) -> i32;
+    }
+    let _ = NtTerminateThread(-2isize as *mut c_void, code as i32);
+    std::process::abort()
+}
+
+extern "system" {
+    fn asm_restored_main_thread_exit();
+    fn asm_restored_worker_thread_exit();
+}
+
+std::arch::global_asm!(
+    ".global asm_restored_main_thread_exit",
+    "asm_restored_main_thread_exit:",
+    "and rsp, -16",
+    "sub rsp, 32",
+    "mov ecx, eax",
+    "call rust_restored_main_thread_exit",
+    "int3",
+    ".global asm_restored_worker_thread_exit",
+    "asm_restored_worker_thread_exit:",
+    "and rsp, -16",
+    "sub rsp, 32",
+    "mov ecx, eax",
+    "call rust_restored_worker_thread_exit",
+    "int3"
+);
+
+unsafe fn resolve_fresh_export_symbol(
+    mod_name_lower: &str,
+    sym_name: &str,
+    depth: usize,
+    tables_by_name: &HashMap<String, FreshSubstrateExports>,
+    name_by_base: &HashMap<u64, String>,
+) -> Option<u64> {
+    if depth > 6 {
+        return None;
+    }
+    let trimmed = mod_name_lower
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(mod_name_lower)
+        .to_ascii_lowercase();
+    let norm = if trimmed.contains('.') {
+        trimmed
+    } else {
+        format!("{trimmed}.dll")
+    };
+    let tbl_opt = if let Some(t) = tables_by_name.get(&norm) {
+        Some(t)
+    } else {
+        let wide: Vec<u16> = std::ffi::OsStr::new(&norm)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        GetModuleHandleW(PCWSTR(wide.as_ptr()))
+            .ok()
+            .and_then(|hm| name_by_base.get(&(hm.0 as u64)))
+            .and_then(|real_name| tables_by_name.get(real_name))
+    };
+    let tbl = tbl_opt?;
+    if let Some(&va) = tbl.direct.get(sym_name) {
+        return Some(va);
+    }
+    if let Some(fwd) = tbl.forwarded.get(sym_name) {
+        if let Some((target_mod, target_sym)) = fwd.rsplit_once('.') {
+            return resolve_fresh_export_symbol(
+                target_mod,
+                target_sym,
+                depth + 1,
+                tables_by_name,
+                name_by_base,
+            );
+        }
+    }
+    None
 }
 
 struct MappedMigrationShm {
@@ -843,7 +939,34 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         }
     }
 
+    let mut fresh_export_tables: HashMap<String, FreshSubstrateExports> = HashMap::new();
+    let mut fresh_name_by_base: HashMap<u64, String> = HashMap::new();
+    for (bname, &fbase) in &fresh_by_name {
+        if fbase == 0 {
+            continue;
+        }
+        fresh_name_by_base.insert(fbase, bname.clone());
+        if let Some(fpe) = inspect_local_pe_reloc_metadata(fbase) {
+            let mut direct = HashMap::with_capacity(fpe.named_exports.len());
+            for (rva, sname) in fpe.named_exports {
+                direct.insert(sname, fbase.saturating_add(rva as u64));
+            }
+            let mut forwarded = HashMap::with_capacity(fpe.forwarded_exports.len());
+            for (sname, target) in fpe.forwarded_exports {
+                forwarded.insert(sname, target);
+            }
+            fresh_export_tables.insert(
+                bname.clone(),
+                FreshSubstrateExports {
+                    direct,
+                    forwarded,
+                },
+            );
+        }
+    }
+
     let mut shifted_substrates: Vec<ShiftedSubstrateMod> = Vec::new();
+    let mut cross_build_export_pairs: Vec<(u64, u64)> = Vec::new();
     for saved_mod in &leaf_img.metadata.modules {
         if saved_mod.tier != ModuleTier::Substrate {
             continue;
@@ -851,11 +974,14 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         let Some(&fresh_base) = fresh_by_name.get(&saved_mod.basename_lower) else {
             continue;
         };
-        let sub_delta = fresh_base as i64 - saved_mod.base as i64;
-        if sub_delta == 0 || saved_mod.base == 0 || saved_mod.size == 0 {
+        if saved_mod.base == 0 || saved_mod.size == 0 {
             continue;
         }
+        let sub_delta = fresh_base as i64 - saved_mod.base as i64;
         let Some(fresh_pe) = inspect_local_pe_reloc_metadata(fresh_base) else {
+            if sub_delta == 0 {
+                continue;
+            }
             anyhow::bail!(
                 "unable to inspect shifted substrate module {} at 0x{:x}",
                 saved_mod.basename_lower,
@@ -866,25 +992,46 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         {
             continue;
         }
-        if saved_mod.text_blake3 == [0u8; 32] || fresh_pe.text_blake3 == [0u8; 32] {
-            anyhow::bail!(
-                "shifted substrate module {} missing normalized PE text digest",
-                saved_mod.basename_lower
-            );
+        let same_binary = saved_mod.text_blake3 != [0u8; 32]
+            && fresh_pe.text_blake3 != [0u8; 32]
+            && saved_mod.text_blake3 == fresh_pe.text_blake3;
+        if sub_delta == 0 && same_binary {
+            continue;
         }
-        if saved_mod.text_blake3 != fresh_pe.text_blake3 {
-            anyhow::bail!(
-                "shifted substrate module {} binary text digest mismatch across hosts",
-                saved_mod.basename_lower
-            );
+        let mut export_va_map: Vec<(u64, u64)> = Vec::new();
+        if !same_binary {
+            for (src_rva, sym_name) in &saved_mod.named_exports {
+                let src_va = saved_mod.base.saturating_add(*src_rva as u64);
+                if let Some(dst_va) = resolve_fresh_export_symbol(
+                    &saved_mod.basename_lower,
+                    sym_name,
+                    0,
+                    &fresh_export_tables,
+                    &fresh_name_by_base,
+                ) {
+                    export_va_map.push((src_va, dst_va));
+                    if src_va != dst_va {
+                        cross_build_export_pairs.push((src_va, dst_va));
+                    }
+                }
+            }
+            export_va_map.sort_unstable_by_key(|p| p.0);
+            export_va_map.dedup_by_key(|p| p.0);
         }
         shifted_substrates.push(ShiftedSubstrateMod {
+            basename_lower: saved_mod.basename_lower.clone(),
             old_base: saved_mod.base,
             old_end: saved_mod.base.saturating_add(saved_mod.size),
             fresh_base,
             delta: sub_delta,
+            same_binary,
             export_fn_rvas: fresh_pe.export_fn_rvas,
+            export_va_map,
+            saved_named_exports: saved_mod.named_exports.clone(),
         });
+    }
+    if !cross_build_export_pairs.is_empty() {
+        register_cross_build_export_remaps(&cross_build_export_pairs);
     }
 
     let mut early_reloc_report = InprocFidelityReport {
@@ -927,13 +1074,15 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
     let protected_iat_spans = collect_protected_import_table_spans(&leaf_img, &fresh_by_name);
 
     if !shifted_substrates.is_empty() {
-        early_reloc_report.export_fn_ptrs_relocated += relocate_substrate_exports_in_writes(
+        let (w_hits, w_cb) = relocate_substrate_exports_in_writes(
             &mut prepared_writes,
             &shifted_substrates,
             &protected_iat_spans,
         );
-        early_reloc_report.export_fn_ptrs_relocated +=
+        let (r_hits, r_cb) =
             relocate_substrate_exports_in_ranges(&non_stack_mem_ranges, &shifted_substrates);
+        early_reloc_report.export_fn_ptrs_relocated += w_hits + r_hits;
+        early_reloc_report.cross_build_exports_rebound += w_cb + r_cb;
     }
 
     preserve_and_rebind_pe_import_tables(
@@ -946,7 +1095,9 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
 
     let mut codec_rebased = rebased_mods.clone();
     for sub in &shifted_substrates {
-        codec_rebased.push((sub.old_base, sub.old_end, sub.delta));
+        if sub.same_binary && sub.delta != 0 {
+            codec_rebased.push((sub.old_base, sub.old_end, sub.delta));
+        }
     }
     if !codec_rebased.is_empty() {
         register_rebased_modules(&codec_rebased);
@@ -958,6 +1109,8 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
     let unwound_stack_slots = unwind_relocate_threads_and_stack_cookies(
         &mut leaf_img,
         &fresh_by_name,
+        &fresh_export_tables,
+        &fresh_name_by_base,
         &app_mod_ranges,
         &agent_rt_rebase,
         &shifted_substrates,
@@ -1453,6 +1606,7 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         &fresh_by_name,
         &prepared_writes,
         &codec_rebased,
+        &shifted_substrates,
     );
     if !rebased_mods.is_empty() {
         mirror_map_rebased_modules_if_free(&rebased_mods);
@@ -1517,8 +1671,12 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         || !inproc_report.wait_packets_failed.is_empty()
         || !inproc_report.iocp_associations_failed.is_empty()
         || inproc_report.iocp_packets_failed > 0
-        || inproc_report.gpu_restore_error.is_some();
-    if (strict_fidelity && has_inproc_failures) || inproc_report.gpu_restore_error.is_some() {
+        || inproc_report.gpu_restore_error.is_some()
+        || inproc_report.cross_build_error.is_some();
+    if (strict_fidelity && has_inproc_failures)
+        || inproc_report.gpu_restore_error.is_some()
+        || inproc_report.cross_build_error.is_some()
+    {
         if let Some(ev) = ready_ev_handle {
             let _ = CloseHandle(ev);
         }
@@ -2415,16 +2573,28 @@ fn collect_image_data_writes_from_blob(
 }
 
 #[inline]
-fn remap_shifted_substrate_export(val: u64, shifted: &[ShiftedSubstrateMod]) -> Option<u64> {
+fn remap_shifted_substrate_export_detailed(
+    val: u64,
+    shifted: &[ShiftedSubstrateMod],
+) -> Option<(u64, bool)> {
     for sub in shifted {
         if val >= sub.old_base && val < sub.old_end {
-            let rva = (val - sub.old_base) as u32;
-            if sub.export_fn_rvas.binary_search(&rva).is_ok() {
-                return Some((val as i64 + sub.delta) as u64);
+            if sub.same_binary {
+                let rva = (val - sub.old_base) as u32;
+                if sub.export_fn_rvas.binary_search(&rva).is_ok() {
+                    return Some(((val as i64 + sub.delta) as u64, false));
+                }
+            } else if let Ok(idx) = sub.export_va_map.binary_search_by_key(&val, |p| p.0) {
+                return Some((sub.export_va_map[idx].1, true));
             }
         }
     }
     None
+}
+
+#[inline]
+fn remap_shifted_substrate_export(val: u64, shifted: &[ShiftedSubstrateMod]) -> Option<u64> {
+    remap_shifted_substrate_export_detailed(val, shifted).map(|(nv, _)| nv)
 }
 
 unsafe fn preserve_and_rebind_pe_import_tables(
@@ -2490,9 +2660,22 @@ unsafe fn preserve_and_rebind_pe_import_tables(
                             .iter()
                             .find(|s| saved_fn >= s.old_base && saved_fn < s.old_end)
                         {
-                            let relocated = (saved_fn as i64 + sub.delta) as u64;
-                            pw.bytes[rel..rel + 8].copy_from_slice(&relocated.to_le_bytes());
-                            report.delay_iat_slots_handled += 1;
+                            if sub.same_binary {
+                                let relocated = (saved_fn as i64 + sub.delta) as u64;
+                                pw.bytes[rel..rel + 8].copy_from_slice(&relocated.to_le_bytes());
+                                report.delay_iat_slots_handled += 1;
+                            } else if let Some(relocated) =
+                                remap_shifted_substrate_export(saved_fn, shifted_substrates)
+                            {
+                                pw.bytes[rel..rel + 8].copy_from_slice(&relocated.to_le_bytes());
+                                report.delay_iat_slots_handled += 1;
+                                report.cross_build_exports_rebound += 1;
+                            } else {
+                                let fresh_thunk = *(slot_va as *const u64);
+                                pw.bytes[rel..rel + 8]
+                                    .copy_from_slice(&fresh_thunk.to_le_bytes());
+                                report.delay_iat_slots_handled += 1;
+                            }
                         } else if saved_fn >= fresh_base && saved_fn < fresh_mod_end {
                             let fresh_thunk = *(slot_va as *const u64);
                             pw.bytes[rel..rel + 8].copy_from_slice(&fresh_thunk.to_le_bytes());
@@ -2544,8 +2727,9 @@ fn relocate_substrate_exports_in_writes(
     writes: &mut [PreparedImageWrite],
     shifted: &[ShiftedSubstrateMod],
     protected_spans: &[(usize, usize)],
-) -> usize {
+) -> (usize, usize) {
     let mut hits = 0usize;
+    let mut cb_hits = 0usize;
     for pw in writes {
         let base_va = pw.dst_addr;
         for (idx, chunk) in pw.bytes.chunks_exact_mut(8).enumerate() {
@@ -2557,21 +2741,26 @@ fn relocate_substrate_exports_in_writes(
                 continue;
             }
             let v = u64::from_le_bytes(chunk.try_into().unwrap());
-            if let Some(nv) = remap_shifted_substrate_export(v, shifted) {
-                chunk.copy_from_slice(&nv.to_le_bytes());
-                hits += 1;
+            if let Some((nv, is_cb)) = remap_shifted_substrate_export_detailed(v, shifted) {
+                if nv != v {
+                    chunk.copy_from_slice(&nv.to_le_bytes());
+                    hits += 1;
+                    if is_cb {
+                        cb_hits += 1;
+                    }
+                }
             }
         }
     }
-    hits
+    (hits, cb_hits)
 }
 
 unsafe fn relocate_substrate_exports_in_ranges(
     ranges: &[(u64, u64)],
     shifted: &[ShiftedSubstrateMod],
-) -> usize {
+) -> (usize, usize) {
     if shifted.is_empty() {
-        return 0;
+        return (0, 0);
     }
     let mut min_s = u64::MAX;
     let mut max_e = 0u64;
@@ -2580,9 +2769,10 @@ unsafe fn relocate_substrate_exports_in_ranges(
         max_e = max_e.max(sub.old_end);
     }
     if min_s >= max_e {
-        return 0;
+        return (0, 0);
     }
     let mut hits = 0usize;
+    let mut cb_hits = 0usize;
     for &(start, end) in ranges {
         let mut cur = start;
         while cur < end {
@@ -2608,12 +2798,15 @@ unsafe fn relocate_substrate_exports_in_ranges(
                         let mut probe = p;
                         while probe < page_end {
                             let v = *(probe as *const u64);
-                            if v >= min_s
-                                && v < max_e
-                                && remap_shifted_substrate_export(v, shifted).is_some()
-                            {
-                                page_has_hit = true;
-                                break;
+                            if v >= min_s && v < max_e {
+                                if let Some((nv, _)) =
+                                    remap_shifted_substrate_export_detailed(v, shifted)
+                                {
+                                    if nv != v {
+                                        page_has_hit = true;
+                                        break;
+                                    }
+                                }
                             }
                             probe += 8;
                         }
@@ -2632,10 +2825,16 @@ unsafe fn relocate_substrate_exports_in_ranges(
                                 while w < page_end {
                                     let v = *(w as *const u64);
                                     if v >= min_s && v < max_e {
-                                        if let Some(nv) = remap_shifted_substrate_export(v, shifted)
+                                        if let Some((nv, is_cb)) =
+                                            remap_shifted_substrate_export_detailed(v, shifted)
                                         {
-                                            *(w as *mut u64) = nv;
-                                            hits += 1;
+                                            if nv != v {
+                                                *(w as *mut u64) = nv;
+                                                hits += 1;
+                                                if is_cb {
+                                                    cb_hits += 1;
+                                                }
+                                            }
                                         }
                                     }
                                     w += 8;
@@ -2663,7 +2862,7 @@ unsafe fn relocate_substrate_exports_in_ranges(
             cur = rend;
         }
     }
-    hits
+    (hits, cb_hits)
 }
 
 unsafe fn write_stack_u64_safe(slot_addr: u64, new_val: u64) {
@@ -2684,9 +2883,12 @@ unsafe fn write_stack_u64_safe(slot_addr: u64, new_val: u64) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn unwind_relocate_threads_and_stack_cookies(
     img: &mut VerifiedImage,
     fresh_by_name: &HashMap<String, u64>,
+    fresh_export_tables: &HashMap<String, FreshSubstrateExports>,
+    fresh_name_by_base: &HashMap<u64, String>,
     app_mod_ranges: &[(u64, u64, i64)],
     agent_rt_rebase: &[(u64, u64, i64)],
     shifted_substrates: &[ShiftedSubstrateMod],
@@ -2713,6 +2915,7 @@ unsafe fn unwind_relocate_threads_and_stack_cookies(
         }
     }
 
+    let has_cross_build = shifted_substrates.iter().any(|s| !s.same_binary);
     let mut all_code_relocs: Vec<(u64, u64, i64, bool)> = Vec::new();
     for &(s, e, d) in app_mod_ranges {
         if d != 0 {
@@ -2725,12 +2928,12 @@ unsafe fn unwind_relocate_threads_and_stack_cookies(
         }
     }
     for sub in shifted_substrates {
-        if sub.delta != 0 {
+        if sub.same_binary && sub.delta != 0 {
             all_code_relocs.push((sub.old_base, sub.old_end, sub.delta, true));
         }
     }
 
-    if all_code_relocs.is_empty() && substrate_cookie_deltas.is_empty() {
+    if all_code_relocs.is_empty() && substrate_cookie_deltas.is_empty() && !has_cross_build {
         return patched_slots;
     }
 
@@ -2743,10 +2946,88 @@ unsafe fn unwind_relocate_threads_and_stack_cookies(
         None
     };
 
-    for tr in &mut img.metadata.threads {
+    let find_cross_build_sub = |va: u64| -> Option<&ShiftedSubstrateMod> {
+        shifted_substrates
+            .iter()
+            .find(|s| !s.same_binary && va >= s.old_base && va < s.old_end)
+    };
+
+    fn classify_saved_sub_export(sub: &ShiftedSubstrateMod, va: u64) -> Option<(u32, &str)> {
+        let rva = (va - sub.old_base) as u32;
+        if sub.saved_named_exports.is_empty() {
+            return None;
+        }
+        let pos = sub.saved_named_exports.partition_point(|&(er, _)| er <= rva);
+        if pos == 0 {
+            return None;
+        }
+        let best_rva = sub.saved_named_exports[pos - 1].0;
+        let mut chosen = sub.saved_named_exports[pos - 1].1.as_str();
+        let mut back = pos;
+        while back > 0 && sub.saved_named_exports[back - 1].0 == best_rva {
+            let cand = sub.saved_named_exports[back - 1].1.as_str();
+            if cand == "BaseThreadInitThunk"
+                || cand == "RtlUserThreadStart"
+                || cand.starts_with("Nt")
+            {
+                chosen = cand;
+            }
+            back -= 1;
+        }
+        Some((best_rva, chosen))
+    }
+
+    for (t_idx, tr) in img.metadata.threads.iter_mut().enumerate() {
         let Ok(mut ctx) = AlignedContext::from_bytes(&tr.context_bytes) else {
             continue;
         };
+        if let Some(cb_sub) = find_cross_build_sub(ctx.0.Rip) {
+            if tr.at_nt_syscall_ret {
+                if ctx.0.Rsp >= 0x10000
+                    && (tr.stack_base == 0 || ctx.0.Rsp + 8 <= tr.stack_base)
+                    && (ctx.0.Rsp & 7) == 0
+                {
+                    let ret_va = *(ctx.0.Rsp as *const u64);
+                    ctx.0.Rip = ret_va;
+                    ctx.0.Rsp = ctx.0.Rsp.wrapping_add(8);
+                    report.substrate_rip_relocated += 1;
+                } else {
+                    report.cross_build_error = Some(format!(
+                        "invalid stack pointer 0x{:x} popping cross-build syscall on tid={}",
+                        ctx.0.Rsp, tr.tid
+                    ));
+                    continue;
+                }
+            } else if let Some(ref entry_sym) = tr.at_nt_syscall_entry {
+                if let Some(fresh_va) = resolve_fresh_export_symbol(
+                    &cb_sub.basename_lower,
+                    entry_sym,
+                    0,
+                    fresh_export_tables,
+                    fresh_name_by_base,
+                ) {
+                    ctx.0.Rip = fresh_va;
+                    report.substrate_rip_relocated += 1;
+                } else {
+                    report.cross_build_error = Some(format!(
+                        "unresolved cross-build syscall export {}!{} on tid={}",
+                        cb_sub.basename_lower, entry_sym, tr.tid
+                    ));
+                    continue;
+                }
+            } else if let Some(mapped_va) =
+                remap_shifted_substrate_export(ctx.0.Rip, shifted_substrates)
+            {
+                ctx.0.Rip = mapped_va;
+                report.substrate_rip_relocated += 1;
+            } else {
+                report.cross_build_error = Some(format!(
+                    "thread tid={} suspended inside cross-build OS module {} at 0x{:x}",
+                    tr.tid, cb_sub.basename_lower, ctx.0.Rip
+                ));
+                continue;
+            }
+        }
         if let Some((new_rip, is_sub)) = remap_code_va(ctx.0.Rip) {
             ctx.0.Rip = new_rip;
             if is_sub {
@@ -2756,9 +3037,16 @@ unsafe fn unwind_relocate_threads_and_stack_cookies(
         relocate_context_for_rebased_modules(&mut ctx.0, app_mod_ranges);
         if !shifted_substrates.is_empty() {
             let fix_sub = |reg: &mut u64, rep: &mut InprocFidelityReport| {
-                if let Some(nv) = remap_shifted_substrate_export(*reg, shifted_substrates) {
-                    *reg = nv;
-                    rep.export_fn_ptrs_relocated += 1;
+                if let Some((nv, is_cb)) =
+                    remap_shifted_substrate_export_detailed(*reg, shifted_substrates)
+                {
+                    if nv != *reg {
+                        *reg = nv;
+                        rep.export_fn_ptrs_relocated += 1;
+                        if is_cb {
+                            rep.cross_build_exports_rebound += 1;
+                        }
+                    }
                 }
             };
             fix_sub(&mut ctx.0.Rax, report);
@@ -2786,6 +3074,11 @@ unsafe fn unwind_relocate_threads_and_stack_cookies(
         let low = rsp0 & !7;
         let high = tr.stack_base;
         let mut uctx = ctx.0;
+        let root_exit_thunk = if t_idx == 0 {
+            asm_restored_main_thread_exit as *const () as usize as u64
+        } else {
+            asm_restored_worker_thread_exit as *const () as usize as u64
+        };
 
         for _ in 0..256 {
             let pc = uctx.Rip;
@@ -2797,6 +3090,29 @@ unsafe fn unwind_relocate_threads_and_stack_cookies(
             let fn_entry = RtlLookupFunctionEntry(pc, &mut img_base, null_mut());
             if fn_entry.is_null() {
                 let raw_ret = *(cur_rsp as *const u64);
+                if let Some(cb_sub) = find_cross_build_sub(raw_ret) {
+                    let is_root = classify_saved_sub_export(cb_sub, raw_ret)
+                        .map(|(er, sname)| {
+                            let rva = (raw_ret - cb_sub.old_base) as u32;
+                            (sname == "BaseThreadInitThunk" || sname == "RtlUserThreadStart")
+                                && rva.saturating_sub(er) < 0x120
+                        })
+                        .unwrap_or(false)
+                        || ((cb_sub.basename_lower == "kernel32.dll"
+                            || cb_sub.basename_lower == "ntdll.dll")
+                            && high.saturating_sub(cur_rsp) <= 0xC00);
+                    if is_root {
+                        write_stack_u64_safe(cur_rsp, root_exit_thunk);
+                        patched_slots.insert(cur_rsp);
+                        report.substrate_return_slots_relocated += 1;
+                    } else if report.cross_build_error.is_none() {
+                        report.cross_build_error = Some(format!(
+                            "mid-stack cross-build return frame in {} at 0x{:x} on tid={}",
+                            cb_sub.basename_lower, raw_ret, tr.tid
+                        ));
+                    }
+                    break;
+                }
                 if let Some((new_ret, is_sub)) = remap_code_va(raw_ret) {
                     write_stack_u64_safe(cur_rsp, new_ret);
                     patched_slots.insert(cur_rsp);
@@ -2854,14 +3170,70 @@ unsafe fn unwind_relocate_threads_and_stack_cookies(
                 if let Some(nv) = remap_rebased_qword(cur_val, app_mod_ranges) {
                     write_stack_u64_safe(slot_va, nv);
                     patched_slots.insert(slot_va);
-                } else if let Some(nv) = remap_shifted_substrate_export(cur_val, shifted_substrates)
+                } else if let Some((nv, is_cb)) =
+                    remap_shifted_substrate_export_detailed(cur_val, shifted_substrates)
                 {
-                    write_stack_u64_safe(slot_va, nv);
-                    patched_slots.insert(slot_va);
-                    report.export_fn_ptrs_relocated += 1;
+                    if nv != cur_val {
+                        write_stack_u64_safe(slot_va, nv);
+                        patched_slots.insert(slot_va);
+                        report.export_fn_ptrs_relocated += 1;
+                        if is_cb {
+                            report.cross_build_exports_rebound += 1;
+                        }
+                    }
                 }
             }
             let raw_caller = uctx.Rip;
+            if let Some(cb_sub) = find_cross_build_sub(raw_caller) {
+                let is_root = classify_saved_sub_export(cb_sub, raw_caller)
+                    .map(|(er, sname)| {
+                        let rva = (raw_caller - cb_sub.old_base) as u32;
+                        (sname == "BaseThreadInitThunk" || sname == "RtlUserThreadStart")
+                            && rva.saturating_sub(er) < 0x120
+                    })
+                    .unwrap_or(false)
+                    || ((cb_sub.basename_lower == "kernel32.dll"
+                        || cb_sub.basename_lower == "ntdll.dll")
+                        && high.saturating_sub(next_rsp) <= 0xC00);
+                if is_root {
+                    let mut patched_ret = false;
+                    if next_rsp >= low + 8 {
+                        let ret_slot = next_rsp - 8;
+                        if *(ret_slot as *const u64) == raw_caller {
+                            write_stack_u64_safe(ret_slot, root_exit_thunk);
+                            patched_slots.insert(ret_slot);
+                            patched_ret = true;
+                        }
+                    }
+                    if !patched_ret && next_rsp >= low + 40 {
+                        let mach_slot = next_rsp - 40;
+                        if *(mach_slot as *const u64) == raw_caller {
+                            write_stack_u64_safe(mach_slot, root_exit_thunk);
+                            patched_slots.insert(mach_slot);
+                            patched_ret = true;
+                        }
+                    }
+                    if patched_ret {
+                        report.substrate_return_slots_relocated += 1;
+                    }
+                } else if report.cross_build_error.is_none() {
+                    let detail = classify_saved_sub_export(cb_sub, raw_caller)
+                        .map(|(er, sname)| {
+                            format!(
+                                "{}!{}+0x{:x}",
+                                cb_sub.basename_lower,
+                                sname,
+                                (raw_caller - cb_sub.old_base) as u32 - er
+                            )
+                        })
+                        .unwrap_or_else(|| format!("{}@0x{:x}", cb_sub.basename_lower, raw_caller));
+                    report.cross_build_error = Some(format!(
+                        "mid-stack cross-build OS frame ({detail}) on tid={}",
+                        tr.tid
+                    ));
+                }
+                break;
+            }
             if let Some((new_caller, is_sub)) = remap_code_va(raw_caller) {
                 let mut patched_ret = false;
                 if next_rsp >= low + 8 {
@@ -3234,6 +3606,7 @@ unsafe fn rekey_app_onexit_tables(
     old_ucrt_cookie: u64,
     new_ucrt_cookie: u64,
     rebased_mods: &[(u64, u64, i64)],
+    shifted_substrates: &[ShiftedSubstrateMod],
 ) {
     if old_ucrt_cookie == 0 || new_ucrt_cookie == 0 || old_ucrt_cookie == new_ucrt_cookie {
         return;
@@ -3319,10 +3692,16 @@ unsafe fn rekey_app_onexit_tables(
                                 *entries_ptr.add(ei) = new_ucrt_cookie;
                             } else {
                                 let mut raw_fn = crt_fast_decode(enc_fn, old_ucrt_cookie);
-                                for &(old_s, old_e, delta) in rebased_mods {
-                                    if raw_fn >= old_s && raw_fn < old_e {
-                                        raw_fn = (raw_fn as i64 + delta) as u64;
-                                        break;
+                                if let Some(mapped_sub) =
+                                    remap_shifted_substrate_export(raw_fn, shifted_substrates)
+                                {
+                                    raw_fn = mapped_sub;
+                                } else {
+                                    for &(old_s, old_e, delta) in rebased_mods {
+                                        if raw_fn >= old_s && raw_fn < old_e {
+                                            raw_fn = (raw_fn as i64 + delta) as u64;
+                                            break;
+                                        }
                                     }
                                 }
                                 *entries_ptr.add(ei) = crt_fast_encode(raw_fn, new_ucrt_cookie);
@@ -3349,6 +3728,7 @@ unsafe fn patch_module_data_security_cookies_and_onexit(
     fresh_by_name: &HashMap<String, u64>,
     prepared_writes: &[PreparedImageWrite],
     rebased_mods: &[(u64, u64, i64)],
+    shifted_substrates: &[ShiftedSubstrateMod],
 ) {
     if let Some(ucrt_mod) = img
         .metadata
@@ -3367,6 +3747,7 @@ unsafe fn patch_module_data_security_cookies_and_onexit(
                     saved_ucrt_cookie,
                     fresh_ucrt_cookie,
                     rebased_mods,
+                    shifted_substrates,
                 );
             }
         }
