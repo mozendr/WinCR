@@ -2222,7 +2222,7 @@ fn load_parent_ancestry(
 }
 
 fn apply_protection_update_to_extents(
-    extents: &mut HashMap<u64, (u64, u64, Vec<SubPageProtection>)>,
+    extents: &mut HashMap<u64, (u64, u64, bool, Vec<SubPageProtection>)>,
     ubase: u64,
     ulen: u64,
     uprot: u32,
@@ -2231,10 +2231,13 @@ fn apply_protection_update_to_extents(
         return;
     }
     let uend = ubase.saturating_add(ulen);
-    for (&ebase, (esz, _, prots)) in extents.iter_mut() {
+    for (&ebase, (esz, _, is_exec, prots)) in extents.iter_mut() {
         let eend = ebase.saturating_add(*esz);
         if uend <= ebase || ubase >= eend {
             continue;
+        }
+        if (uprot & 0xF0) != 0 {
+            *is_exec = true;
         }
         let rel_s = ubase.max(ebase) - ebase;
         let rel_e = uend.min(eend) - ebase;
@@ -2306,7 +2309,8 @@ fn capture_va_from_clone(
         .map(|st| st.extent_generations.iter().copied().collect())
         .unwrap_or_default();
     let mut parent_cow_hashes: HashMap<u64, [u8; 32]> = HashMap::new();
-    let mut parent_cow_extents: HashMap<u64, (u64, u64, Vec<SubPageProtection>)> = HashMap::new();
+    let mut parent_cow_extents: HashMap<u64, (u64, u64, bool, Vec<SubPageProtection>)> =
+        HashMap::new();
     let mut inc_ref = None;
     let mut ww_epoch_matches = false;
 
@@ -2358,7 +2362,12 @@ fn capture_va_from_clone(
             for ext in &aimg.metadata.cow_extents {
                 parent_cow_extents.insert(
                     ext.allocation_base,
-                    (ext.size, ext.extent_gen, ext.sub_protections.clone()),
+                    (
+                        ext.size,
+                        ext.extent_gen,
+                        ext.executable,
+                        ext.sub_protections.clone(),
+                    ),
                 );
                 let cur_gen = live_extent_gens
                     .get(&ext.allocation_base)
@@ -2386,7 +2395,7 @@ fn capture_va_from_clone(
             if let Some(inc_sec) = aimg.metadata.incremental_payload_section_id {
                 let any_non_ww_dirty = aimg.metadata.dirty_pages.iter().any(|dp| {
                     !ww_epoch_matches
-                        || !parent_cow_extents.iter().any(|(&eb, &(esz, egen, _))| {
+                        || !parent_cow_extents.iter().any(|(&eb, &(esz, egen, _, _))| {
                             let cgen = live_extent_gens.get(&eb).copied().unwrap_or(0);
                             egen != 0
                                 && cgen == egen
@@ -2442,7 +2451,7 @@ fn capture_va_from_clone(
             known_app_mapped_ranges.push((sb, sb.saturating_add(ALLOC_GRANULARITY)));
         }
     }
-    for (&pbase, &(psz, _, _)) in &parent_cow_extents {
+    for (&pbase, &(psz, _, _, _)) in &parent_cow_extents {
         known_app_mapped_ranges.push((pbase, pbase.saturating_add(psz)));
     }
     let mut active_shared_view_ranges: Vec<(u64, u64)> = Vec::new();
@@ -2695,8 +2704,11 @@ fn capture_va_from_clone(
             }
 
             let cur_extent_gen = live_extent_gens.get(&alloc_base).copied().unwrap_or(0);
-            if ww_epoch_matches {
-                if let Some((parent_sz, parent_gen, parent_prots)) =
+            let ext_ww_valid = !in_memory_parent
+                .map(|m| m.ww_invalidated_bases.contains(&alloc_base))
+                .unwrap_or(false);
+            if ww_epoch_matches && ext_ww_valid {
+                if let Some((parent_sz, parent_gen, _, parent_prots)) =
                     parent_cow_extents.get(&alloc_base)
                 {
                     if *parent_sz == aligned_total
@@ -2793,7 +2805,7 @@ fn capture_va_from_clone(
 
             observed_cow_bases.insert(alloc_base);
 
-            if let Some((parent_sz, _, parent_prots)) = parent_cow_extents.get(&alloc_base) {
+            if let Some((parent_sz, _, _, parent_prots)) = parent_cow_extents.get(&alloc_base) {
                 if *parent_sz == full_bytes.len() as u64 {
                     for sp in &sub_prots {
                         let same_prot = parent_prots.iter().any(|pp| {
@@ -2908,8 +2920,8 @@ fn capture_va_from_clone(
         }
     }
 
-    if inc_ref.is_some() {
-        for (&p_base, &(p_sz, _, _)) in &parent_cow_extents {
+    if inc_ref.is_some() || in_memory_parent.is_some() {
+        for (&p_base, &(p_sz, _, _, _)) in &parent_cow_extents {
             if !observed_cow_bases.contains(&p_base) {
                 unmapped_extents.push((p_base, p_sz));
             }
@@ -3248,11 +3260,12 @@ pub fn predump_process(
 
 pub(crate) struct InMemoryMigrationParent {
     pub write_watch_epoch: u64,
-    pub cow_extents: HashMap<u64, (u64, u64, Vec<SubPageProtection>)>,
+    pub cow_extents: HashMap<u64, (u64, u64, bool, Vec<SubPageProtection>)>,
     pub cow_page_hashes: HashMap<u64, [u8; 32]>,
+    pub ww_invalidated_bases: HashSet<u64>,
 }
 
-pub(crate) struct MigrationRound0Capture {
+pub(crate) struct MigrationSourcePreflight {
     pub os_version: String,
     pub os_build: u32,
     pub exe_path: String,
@@ -3260,6 +3273,11 @@ pub(crate) struct MigrationRound0Capture {
     pub exe_blake3: [u8; 32],
     pub working_dir: String,
     pub modules: Vec<ModuleRecord>,
+    pub app_module_hashes: Vec<(String, [u8; 32])>,
+    pub has_cuda: bool,
+}
+
+pub(crate) struct MigrationRound0Capture {
     pub cow_extents: Vec<CowExtentInput>,
     pub baseline: InMemoryMigrationParent,
     pub sealed_gpu_state: Option<ntcr_format::GpuCheckpointState>,
@@ -3288,11 +3306,16 @@ pub(crate) struct FrozenMigrationSourceGuard {
     suspended: bool,
     ctl_armed: bool,
     retired: bool,
+    commit_fenced: bool,
 }
 
 impl FrozenMigrationSourceGuard {
+    pub(crate) fn fence_before_commit(&mut self) {
+        self.commit_fenced = true;
+    }
+
     pub(crate) fn abort_and_resume(&mut self) {
-        if self.retired {
+        if self.retired || self.commit_fenced {
             return;
         }
         if self.suspended {
@@ -3325,7 +3348,7 @@ impl FrozenMigrationSourceGuard {
 
 impl Drop for FrozenMigrationSourceGuard {
     fn drop(&mut self) {
-        if !self.retired {
+        if !self.retired && !self.commit_fenced {
             self.abort_and_resume();
         }
     }
@@ -3362,6 +3385,78 @@ unsafe fn read_named_shm_meta_and_payload(
     Ok((state, payload_vec))
 }
 
+pub(crate) fn preflight_inspect_migration_source(pid: u32) -> Result<MigrationSourcePreflight> {
+    let _pid_lock = PidCheckpointGuard::acquire(&[pid])?;
+    let access = PROCESS_VM_READ | PROCESS_QUERY_INFORMATION;
+    let h_proc = AutoHandle(
+        unsafe { OpenProcess(access, false, pid) }
+            .with_context(|| format!("OpenProcess({pid}) failed in migration preflight"))?,
+    );
+    match query_control_pipe_checked(pid, &ControlRequest::QueryRuntimeState)? {
+        Some(ControlResponse::State(_)) => {}
+        None => bail!(
+            "live migration requires a WinCR-instrumented target process (pid {pid} has no runtime control channel)"
+        ),
+        Some(other) => bail!("unexpected QueryRuntimeState response on pid {pid}: {other:?}"),
+    }
+    let exe_path = get_process_exe_path(h_proc.0)?;
+    let exe_bytes = fs::read(&exe_path).with_context(|| format!("reading exe {exe_path}"))?;
+    let exe_size = exe_bytes.len() as u64;
+    let exe_blake3 = *blake3::hash(&exe_bytes).as_bytes();
+    let (_, working_dir, _) = read_remote_process_params(h_proc.0).unwrap_or_default();
+    let raw_modules = walk_remote_peb_modules(h_proc.0)?;
+    let mut modules = Vec::with_capacity(raw_modules.len());
+    let mut app_module_hashes = Vec::new();
+    let mut has_cuda = false;
+    for (idx, rm) in raw_modules.iter().enumerate() {
+        let basename_lower = rm
+            .full_path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&rm.full_path)
+            .to_ascii_lowercase();
+        if basename_lower == "ntcr_probe.dll" {
+            continue;
+        }
+        if basename_lower == "nvcuda.dll" {
+            has_cuda = true;
+        }
+        let tier = classify_module_tier(&rm.full_path, &basename_lower, idx == 0);
+        let file_size = fs::metadata(&rm.full_path).map(|m| m.len()).unwrap_or(0);
+        if tier == ModuleTier::RuntimeOrApp {
+            if let Ok(mb) = fs::read(&rm.full_path) {
+                app_module_hashes.push((basename_lower.clone(), *blake3::hash(&mb).as_bytes()));
+            }
+        }
+        modules.push(ModuleRecord {
+            full_path: rm.full_path.clone(),
+            basename_lower,
+            base: rm.base,
+            size: rm.size,
+            pe_timestamp: 0,
+            file_size,
+            tier,
+            security_cookie_va: None,
+            security_cookie_value: None,
+            tls_index_va: None,
+            tls_template_len: 0,
+            text_blake3: [0u8; 32],
+        });
+    }
+    let (os_version, os_build) = query_os_version();
+    Ok(MigrationSourcePreflight {
+        os_version,
+        os_build,
+        exe_path,
+        exe_size,
+        exe_blake3,
+        working_dir,
+        modules,
+        app_module_hashes,
+        has_cuda,
+    })
+}
+
 pub(crate) fn capture_migration_round0_in_memory(pid: u32) -> Result<MigrationRound0Capture> {
     let _pid_lock = PidCheckpointGuard::acquire(&[pid])?;
     let access = PROCESS_VM_READ
@@ -3384,8 +3479,10 @@ pub(crate) fn capture_migration_round0_in_memory(pid: u32) -> Result<MigrationRo
                 payload_len,
                 ..
             }) => {
-                let (gs, payload) =
-                    unsafe { read_named_shm_meta_and_payload(&shm, meta_len, payload_len)? };
+                let copy_res =
+                    unsafe { read_named_shm_meta_and_payload(&shm, meta_len, payload_len) };
+                let _ = query_control_pipe(pid, &ControlRequest::ReleaseSealedGpuShm);
+                let (gs, payload) = copy_res?;
                 let hints: Vec<ParentGpuExtentHint> = gs
                     .extents
                     .iter()
@@ -3400,7 +3497,10 @@ pub(crate) fn capture_migration_round0_in_memory(pid: u32) -> Result<MigrationRo
                     .collect();
                 (Some(gs), payload, hints)
             }
-            Some(ControlResponse::SealedGpuExported { .. }) => (None, Vec::new(), Vec::new()),
+            Some(ControlResponse::SealedGpuExported { .. }) => {
+                let _ = query_control_pipe(pid, &ControlRequest::ReleaseSealedGpuShm);
+                (None, Vec::new(), Vec::new())
+            }
             None => bail!(
                 "live migration requires a WinCR-instrumented target process (pid {pid} has no runtime control channel)"
             ),
@@ -3411,12 +3511,6 @@ pub(crate) fn capture_migration_round0_in_memory(pid: u32) -> Result<MigrationRo
         Some(ControlResponse::State(st)) => st,
         other => bail!("unexpected QueryRuntimeState response on pid {pid}: {other:?}"),
     };
-
-    let exe_path = get_process_exe_path(h_proc.0)?;
-    let exe_bytes = fs::read(&exe_path).with_context(|| format!("reading exe {exe_path}"))?;
-    let exe_size = exe_bytes.len() as u64;
-    let exe_blake3 = *blake3::hash(&exe_bytes).as_bytes();
-    let (_, working_dir, _) = read_remote_process_params(h_proc.0).unwrap_or_default();
 
     unsafe {
         let rc = NtSuspendProcess(h_proc.0 .0);
@@ -3592,7 +3686,12 @@ pub(crate) fn capture_migration_round0_in_memory(pid: u32) -> Result<MigrationRo
             let sz = align_up_4k(ext.bytes.len() as u64);
             base_extents.insert(
                 ext.allocation_base,
-                (sz, ext.extent_gen, ext.sub_protections.clone()),
+                (
+                    sz,
+                    ext.extent_gen,
+                    ext.executable,
+                    ext.sub_protections.clone(),
+                ),
             );
             for (pi, page) in ext.bytes.chunks(PAGE_SIZE as usize).enumerate() {
                 if page.len() == PAGE_SIZE as usize {
@@ -3602,20 +3701,13 @@ pub(crate) fn capture_migration_round0_in_memory(pid: u32) -> Result<MigrationRo
             }
         }
 
-        let (os_version, os_build) = query_os_version();
         Ok(MigrationRound0Capture {
-            os_version,
-            os_build,
-            exe_path,
-            exe_size,
-            exe_blake3,
-            working_dir,
-            modules,
             cow_extents,
             baseline: InMemoryMigrationParent {
                 write_watch_epoch: candidate_ww_epoch,
                 cow_extents: base_extents,
                 cow_page_hashes: base_hashes,
+                ww_invalidated_bases: HashSet::new(),
             },
             sealed_gpu_state,
             sealed_gpu_payload,
@@ -3655,7 +3747,7 @@ pub(crate) fn capture_migration_precopy_delta_in_memory(
     let stale_bases: Vec<(u64, u64)> = baseline
         .cow_extents
         .iter()
-        .filter_map(|(&b, &(sz, egen, _))| {
+        .filter_map(|(&b, &(sz, egen, _, _))| {
             if egen != 0 && (!live_bases.contains(&b) || live_gens.get(&b).copied() != Some(egen)) {
                 Some((b, sz))
             } else {
@@ -3665,6 +3757,7 @@ pub(crate) fn capture_migration_precopy_delta_in_memory(
         .collect();
     for (sb, ssz) in stale_bases {
         baseline.cow_extents.remove(&sb);
+        baseline.ww_invalidated_bases.remove(&sb);
         let pages = align_up_4k(ssz) / PAGE_SIZE;
         for pi in 0..pages {
             baseline.cow_page_hashes.remove(&(sb + pi * PAGE_SIZE));
@@ -3686,13 +3779,14 @@ pub(crate) fn capture_migration_precopy_delta_in_memory(
         .chain(st.valloc_arena_extents.iter())
     {
         let aligned_sz = align_up_4k(esize);
-        let Some(&(bsz, bgen, _)) = baseline.cow_extents.get(&ebase) else {
+        let Some(&(bsz, bgen, _, _)) = baseline.cow_extents.get(&ebase) else {
             continue;
         };
         if bgen == 0 || bsz != aligned_sz || live_gens.get(&ebase).copied() != Some(bgen) {
             continue;
         }
         let Some(daddrs) = query_remote_write_watch(h_proc.0, ebase, aligned_sz, true) else {
+            baseline.ww_invalidated_bases.insert(ebase);
             continue;
         };
         for pva in daddrs {
@@ -3711,6 +3805,7 @@ pub(crate) fn capture_migration_precopy_delta_in_memory(
                 || mbi.State != MEM_COMMIT
                 || (mbi.Protect.0 & (PAGE_GUARD.0 | PAGE_NOACCESS.0)) != 0
             {
+                baseline.ww_invalidated_bases.insert(ebase);
                 continue;
             }
             let mut page_buf = vec![0u8; PAGE_SIZE as usize];
@@ -3724,6 +3819,8 @@ pub(crate) fn capture_migration_precopy_delta_in_memory(
                         bytes: page_buf,
                     });
                 }
+            } else {
+                baseline.ww_invalidated_bases.insert(ebase);
             }
         }
     }
@@ -3757,16 +3854,70 @@ pub(crate) fn freeze_and_capture_migration_cutover_in_memory(
 
     on_before_quiesce()?;
 
-    let runtime_state = match query_control_pipe_checked(
-        pid,
-        &ControlRequest::PrepareMigrationCutoverShm {
-            parent_gpu_hints: parent_gpu_hints.to_vec(),
-        },
-    )? {
+    let mut hints_shm_guard: Option<AutoHandle> = None;
+    let cutover_req = if !parent_gpu_hints.is_empty() {
+        let encoded = bincode::serialize(parent_gpu_hints)
+            .context("serializing parent GPU hints for cutover")?;
+        if encoded.len() > 256 * 1024 {
+            use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows::Win32::System::Memory::{
+                CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_WRITE, PAGE_READWRITE,
+            };
+            let shm_name = format!(
+                r"Local\ntcr_mig_hints_{}_{}",
+                std::process::id(),
+                unix_ms()
+            );
+            let wide = encode_wide_z(&shm_name);
+            let total = encoded.len().max(4096);
+            let h_map = unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    None,
+                    PAGE_READWRITE,
+                    ((total as u64) >> 32) as u32,
+                    (total as u64 & 0xFFFF_FFFF) as u32,
+                    PCWSTR(wide.as_ptr()),
+                )
+            }
+            .context("CreateFileMappingW(parent_gpu_hints_shm)")?;
+            let auto_h = AutoHandle(h_map);
+            let mv = unsafe { MapViewOfFile(auto_h.0, FILE_MAP_WRITE, 0, 0, total) };
+            if mv.Value.is_null() {
+                bail!("MapViewOfFile(parent_gpu_hints_shm) returned null");
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    encoded.as_ptr(),
+                    mv.Value as *mut u8,
+                    encoded.len(),
+                );
+                let _ = UnmapViewOfFile(mv);
+            }
+            hints_shm_guard = Some(auto_h);
+            ControlRequest::PrepareMigrationCutoverShm {
+                parent_gpu_hints: Vec::new(),
+                parent_gpu_hints_shm: Some((shm_name, encoded.len())),
+            }
+        } else {
+            ControlRequest::PrepareMigrationCutoverShm {
+                parent_gpu_hints: parent_gpu_hints.to_vec(),
+                parent_gpu_hints_shm: None,
+            }
+        }
+    } else {
+        ControlRequest::PrepareMigrationCutoverShm {
+            parent_gpu_hints: Vec::new(),
+            parent_gpu_hints_shm: None,
+        }
+    };
+
+    let runtime_state = match query_control_pipe_checked(pid, &cutover_req)? {
         Some(ControlResponse::Prepared(st)) => st,
         None => bail!("target pid {pid} lost runtime control channel at cutover"),
         Some(other) => bail!("unexpected PrepareMigrationCutoverShm response: {other:?}"),
     };
+    drop(hints_shm_guard);
 
     let mut frozen_guard = FrozenMigrationSourceGuard {
         pid,
@@ -3775,6 +3926,7 @@ pub(crate) fn freeze_and_capture_migration_cutover_in_memory(
         suspended: false,
         ctl_armed: true,
         retired: false,
+        commit_fenced: false,
     };
 
     unsafe {
@@ -3992,13 +4144,13 @@ pub(crate) fn freeze_and_capture_migration_cutover_in_memory(
         )?;
 
         let mut final_cow_metas: Vec<ntcr_format::CowExtentMeta> = Vec::new();
-        for (&b, &(sz, egen, ref subs)) in &baseline.cow_extents {
+        for (&b, &(sz, egen, is_exec, ref subs)) in &baseline.cow_extents {
             if !unmapped_extents.iter().any(|&(ub, _)| ub == b) {
                 final_cow_metas.push(ntcr_format::CowExtentMeta {
                     allocation_base: b,
                     size: sz,
                     extent_gen: egen,
-                    executable: false,
+                    executable: is_exec,
                     toc_section_id: 0,
                     file_offset: 0,
                     sub_protections: subs.clone(),

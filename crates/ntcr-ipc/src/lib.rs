@@ -250,9 +250,12 @@ pub enum ControlRequest {
         parent_gpu_hints_file: Option<String>,
     },
     ExportSealedGpuShm,
+    ReleaseSealedGpuShm,
     PrepareMigrationCutoverShm {
         #[serde(default)]
         parent_gpu_hints: Vec<ParentGpuExtentHint>,
+        #[serde(default)]
+        parent_gpu_hints_shm: Option<(String, usize)>,
     },
     ResumeExecution,
     QueryRuntimeState,
@@ -325,6 +328,8 @@ pub struct InprocFidelityReport {
     pub delay_iat_slots_handled: usize,
     #[serde(default)]
     pub export_fn_ptrs_relocated: usize,
+    #[serde(default)]
+    pub restored_listen_ports: Vec<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -464,6 +469,10 @@ pub enum ProxyControlReq {
     FreezeAndPrepareHandoff,
     PrepareMigrationCutover,
     DrainPrevBackendTx,
+    VerifyMigrationCutoverReady {
+        #[serde(default)]
+        new_target: Option<String>,
+    },
     CommitMigrationCutover {
         #[serde(default)]
         new_target: Option<String>,
@@ -539,6 +548,8 @@ pub struct RuntimeStateSnapshot {
     pub sync_objects: Vec<LedgerSyncObject>,
     pub tracked_worker_tids: Vec<u32>,
     pub workers_parked: u32,
+    #[serde(default)]
+    pub all_workers_quiesced: bool,
     #[serde(default)]
     pub iocp_ports: Vec<LedgerIocpPort>,
     #[serde(default)]

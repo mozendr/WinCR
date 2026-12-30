@@ -616,21 +616,32 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
     }
 
     let mut loaded_any_substrate = false;
-    for saved_mod in &leaf_img.metadata.modules {
-        if saved_mod.tier == ModuleTier::Substrate
-            && !saved_mod.basename_lower.starts_with("nv")
-            && !fresh_by_name.contains_key(&saved_mod.basename_lower)
-        {
-            let wide: Vec<u16> = std::ffi::OsStr::new(&saved_mod.basename_lower)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            if LoadLibraryW(PCWSTR(wide.as_ptr())).is_ok() {
-                loaded_any_substrate = true;
+    {
+        let _nv_guard = crate::arena::CudaDriverCallGuard::enter();
+        for saved_mod in &leaf_img.metadata.modules {
+            if saved_mod.tier == ModuleTier::Substrate
+                && !fresh_by_name.contains_key(&saved_mod.basename_lower)
+            {
+                let wide_base: Vec<u16> = std::ffi::OsStr::new(&saved_mod.basename_lower)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let mut ok = LoadLibraryW(PCWSTR(wide_base.as_ptr())).is_ok();
+                if !ok && Path::new(&saved_mod.full_path).exists() {
+                    let wide_full: Vec<u16> = std::ffi::OsStr::new(&saved_mod.full_path)
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    ok = LoadLibraryW(PCWSTR(wide_full.as_ptr())).is_ok();
+                }
+                if ok {
+                    loaded_any_substrate = true;
+                }
             }
         }
     }
     if loaded_any_substrate {
+        crate::arena::refresh_module_alloc_ranges();
         fresh_modules = walk_remote_peb_modules(GetCurrentProcess()).unwrap_or_default();
         fresh_by_name.clear();
         for m in &fresh_modules {
@@ -851,10 +862,17 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
                 fresh_base
             );
         };
-        if saved_mod.text_blake3 != [0u8; 32]
-            && fresh_pe.text_blake3 != [0u8; 32]
-            && saved_mod.text_blake3 != fresh_pe.text_blake3
+        if fresh_pe.text_rva == 0 && fresh_pe.text_vsize == 0 && saved_mod.text_blake3 == [0u8; 32]
         {
+            continue;
+        }
+        if saved_mod.text_blake3 == [0u8; 32] || fresh_pe.text_blake3 == [0u8; 32] {
+            anyhow::bail!(
+                "shifted substrate module {} missing normalized PE text digest",
+                saved_mod.basename_lower
+            );
+        }
+        if saved_mod.text_blake3 != fresh_pe.text_blake3 {
             anyhow::bail!(
                 "shifted substrate module {} binary text digest mismatch across hosts",
                 saved_mod.basename_lower
@@ -900,6 +918,24 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         }
     }
 
+    let non_stack_mem_ranges: Vec<(u64, u64)> = all_restored_mem_ranges
+        .iter()
+        .copied()
+        .filter(|rng| !stack_ranges.contains(rng))
+        .collect();
+
+    let protected_iat_spans = collect_protected_import_table_spans(&leaf_img, &fresh_by_name);
+
+    if !shifted_substrates.is_empty() {
+        early_reloc_report.export_fn_ptrs_relocated += relocate_substrate_exports_in_writes(
+            &mut prepared_writes,
+            &shifted_substrates,
+            &protected_iat_spans,
+        );
+        early_reloc_report.export_fn_ptrs_relocated +=
+            relocate_substrate_exports_in_ranges(&non_stack_mem_ranges, &shifted_substrates);
+    }
+
     preserve_and_rebind_pe_import_tables(
         &leaf_img,
         &fresh_by_name,
@@ -907,19 +943,6 @@ unsafe fn execute_restore_pipeline() -> anyhow::Result<()> {
         &mut prepared_writes,
         &mut early_reloc_report,
     );
-
-    let non_stack_mem_ranges: Vec<(u64, u64)> = all_restored_mem_ranges
-        .iter()
-        .copied()
-        .filter(|rng| !stack_ranges.contains(rng))
-        .collect();
-
-    if !shifted_substrates.is_empty() {
-        early_reloc_report.export_fn_ptrs_relocated +=
-            relocate_substrate_exports_in_writes(&mut prepared_writes, &shifted_substrates);
-        early_reloc_report.export_fn_ptrs_relocated +=
-            relocate_substrate_exports_in_ranges(&non_stack_mem_ranges, &shifted_substrates);
-    }
 
     let mut codec_rebased = rebased_mods.clone();
     for sub in &shifted_substrates {
@@ -2482,13 +2505,57 @@ unsafe fn preserve_and_rebind_pe_import_tables(
     }
 }
 
+unsafe fn collect_protected_import_table_spans(
+    img: &VerifiedImage,
+    fresh_by_name: &HashMap<String, u64>,
+) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    for m in &img.metadata.modules {
+        if m.tier != ModuleTier::MainExe && m.tier != ModuleTier::RuntimeOrApp {
+            continue;
+        }
+        let Some(&fresh_base) = fresh_by_name.get(&m.basename_lower) else {
+            continue;
+        };
+        let Some(pe) = inspect_local_pe_reloc_metadata(fresh_base) else {
+            continue;
+        };
+        if pe.primary_iat_rva != 0 && pe.primary_iat_size >= 8 {
+            let s = (fresh_base as usize).saturating_add(pe.primary_iat_rva as usize);
+            let e = s.saturating_add(pe.primary_iat_size as usize);
+            spans.push((s, e));
+        }
+        for dl in &pe.delay_imports {
+            if dl.phmod_rva != 0 {
+                let ph = (fresh_base as usize).saturating_add(dl.phmod_rva as usize);
+                spans.push((ph, ph.saturating_add(8)));
+            }
+            if dl.iat_rva != 0 && dl.slot_count > 0 {
+                let ds = (fresh_base as usize).saturating_add(dl.iat_rva as usize);
+                let de = ds.saturating_add(dl.slot_count.saturating_mul(8));
+                spans.push((ds, de));
+            }
+        }
+    }
+    spans
+}
+
 fn relocate_substrate_exports_in_writes(
     writes: &mut [PreparedImageWrite],
     shifted: &[ShiftedSubstrateMod],
+    protected_spans: &[(usize, usize)],
 ) -> usize {
     let mut hits = 0usize;
     for pw in writes {
-        for chunk in pw.bytes.chunks_exact_mut(8) {
+        let base_va = pw.dst_addr;
+        for (idx, chunk) in pw.bytes.chunks_exact_mut(8).enumerate() {
+            let slot_va = base_va + idx * 8;
+            if protected_spans
+                .iter()
+                .any(|&(ps, pe)| slot_va + 8 > ps && slot_va < pe)
+            {
+                continue;
+            }
             let v = u64::from_le_bytes(chunk.try_into().unwrap());
             if let Some(nv) = remap_shifted_substrate_export(v, shifted) {
                 chunk.copy_from_slice(&nv.to_le_bytes());
@@ -4405,10 +4472,23 @@ unsafe fn reconstruct_pinned_winsock_sockets(
                     }
                 } else {
                     let orig_listen: WsListenFn = std::mem::transmute(listen_ptr);
-                    if orig_listen(created_sock, *backlog) != 0
-                        && !report.sockets_failed.contains(&target_val)
-                    {
-                        report.sockets_failed.push(target_val);
+                    if orig_listen(created_sock, *backlog) != 0 {
+                        if !report.sockets_failed.contains(&target_val) {
+                            report.sockets_failed.push(target_val);
+                        }
+                    } else if !gsn_ptr.is_null() {
+                        let gsn: WsGetsocknameFn = std::mem::transmute(gsn_ptr);
+                        let mut storage = [0u8; 128];
+                        let mut slen = 128i32;
+                        if gsn(created_sock, storage.as_mut_ptr(), &mut slen) == 0
+                            && slen >= 4
+                            && slen <= 128
+                        {
+                            let lport = u16::from_be_bytes([storage[2], storage[3]]);
+                            if lport != 0 && !report.restored_listen_ports.contains(&lport) {
+                                report.restored_listen_ports.push(lport);
+                            }
+                        }
                     }
                 }
             }

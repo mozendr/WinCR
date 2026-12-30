@@ -67,23 +67,139 @@ static LEDGER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static QUIESCE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PARKED_WORKERS: AtomicU32 = AtomicU32::new(0);
 static WAITING_WORKERS: AtomicU32 = AtomicU32::new(0);
+const QUIESCE_TID_SLOTS: usize = 512;
+static MAIN_TID: AtomicU32 = AtomicU32::new(0);
+static WAITING_TID_TABLE: [AtomicU32; QUIESCE_TID_SLOTS] =
+    [const { AtomicU32::new(0) }; QUIESCE_TID_SLOTS];
+static WAITING_DEPTH_TABLE: [AtomicU32; QUIESCE_TID_SLOTS] =
+    [const { AtomicU32::new(0) }; QUIESCE_TID_SLOTS];
+static PARKED_TID_TABLE: [AtomicU32; QUIESCE_TID_SLOTS] =
+    [const { AtomicU32::new(0) }; QUIESCE_TID_SLOTS];
+static PARKED_DEPTH_TABLE: [AtomicU32; QUIESCE_TID_SLOTS] =
+    [const { AtomicU32::new(0) }; QUIESCE_TID_SLOTS];
+static SELECT_POLL_TID_TABLE: [AtomicU32; QUIESCE_TID_SLOTS] =
+    [const { AtomicU32::new(0) }; QUIESCE_TID_SLOTS];
+static SELECT_POLL_DEPTH_TABLE: [AtomicU32; QUIESCE_TID_SLOTS] =
+    [const { AtomicU32::new(0) }; QUIESCE_TID_SLOTS];
 
-pub(crate) struct KernelWaitCounter;
+#[inline]
+fn record_tid_enter(
+    tid: u32,
+    tid_table: &[AtomicU32; QUIESCE_TID_SLOTS],
+    depth_table: &[AtomicU32; QUIESCE_TID_SLOTS],
+) -> Option<usize> {
+    if tid == 0 {
+        return None;
+    }
+    let start = ((tid as usize).wrapping_mul(2654435761)) & (QUIESCE_TID_SLOTS - 1);
+    for step in 0..QUIESCE_TID_SLOTS {
+        let idx = (start + step) & (QUIESCE_TID_SLOTS - 1);
+        let cur = tid_table[idx].load(Ordering::Acquire);
+        if cur == tid {
+            depth_table[idx].fetch_add(1, Ordering::AcqRel);
+            return Some(idx);
+        }
+        if cur == 0
+            && tid_table[idx]
+                .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            depth_table[idx].store(1, Ordering::Release);
+            return Some(idx);
+        }
+    }
+    None
+}
+
+#[inline]
+fn record_tid_leave(
+    slot_opt: Option<usize>,
+    tid_table: &[AtomicU32; QUIESCE_TID_SLOTS],
+    depth_table: &[AtomicU32; QUIESCE_TID_SLOTS],
+) {
+    if let Some(idx) = slot_opt {
+        let prev = depth_table[idx].fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
+            depth_table[idx].store(0, Ordering::Release);
+            tid_table[idx].store(0, Ordering::Release);
+        }
+    }
+}
+
+#[inline]
+fn is_tid_in_table(tid: u32, tid_table: &[AtomicU32; QUIESCE_TID_SLOTS]) -> bool {
+    if tid == 0 {
+        return false;
+    }
+    let start = ((tid as usize).wrapping_mul(2654435761)) & (QUIESCE_TID_SLOTS - 1);
+    for step in 0..QUIESCE_TID_SLOTS {
+        let idx = (start + step) & (QUIESCE_TID_SLOTS - 1);
+        if tid_table[idx].load(Ordering::Acquire) == tid {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) struct KernelWaitCounter {
+    slot: Option<usize>,
+}
 
 impl KernelWaitCounter {
     #[inline]
     pub(crate) fn enter() -> Self {
         WAITING_WORKERS.fetch_add(1, Ordering::AcqRel);
-        Self
+        let tid = unsafe { crate::arena::current_tid_fast() };
+        let slot = record_tid_enter(tid, &WAITING_TID_TABLE, &WAITING_DEPTH_TABLE);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        Self { slot }
     }
 }
 
 impl Drop for KernelWaitCounter {
     #[inline]
     fn drop(&mut self) {
+        record_tid_leave(self.slot.take(), &WAITING_TID_TABLE, &WAITING_DEPTH_TABLE);
         let _ = WAITING_WORKERS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
             Some(v.saturating_sub(1))
         });
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+}
+
+pub(crate) struct SelectPollGuard {
+    slot: Option<usize>,
+}
+
+impl SelectPollGuard {
+    #[inline]
+    pub(crate) fn enter() -> Self {
+        let tid = unsafe { crate::arena::current_tid_fast() };
+        let slot = record_tid_enter(tid, &SELECT_POLL_TID_TABLE, &SELECT_POLL_DEPTH_TABLE);
+        Self { slot }
+    }
+}
+
+impl Drop for SelectPollGuard {
+    #[inline]
+    fn drop(&mut self) {
+        record_tid_leave(
+            self.slot.take(),
+            &SELECT_POLL_TID_TABLE,
+            &SELECT_POLL_DEPTH_TABLE,
+        );
+    }
+}
+
+#[inline]
+pub(crate) fn is_current_tid_in_select_poll() -> bool {
+    let tid = unsafe { crate::arena::current_tid_fast() };
+    is_tid_in_table(tid, &SELECT_POLL_TID_TABLE)
+}
+
+pub fn register_main_tid(tid: u32) {
+    if tid != 0 {
+        MAIN_TID.store(tid, Ordering::SeqCst);
     }
 }
 
@@ -99,14 +215,47 @@ pub fn is_ledger_active() -> bool {
     LEDGER_ACTIVE.load(Ordering::Acquire)
 }
 
+#[inline]
+pub fn is_quiesce_requested() -> bool {
+    QUIESCE_ACTIVE.load(Ordering::SeqCst)
+}
+
 pub fn set_quiesce(active: bool) {
-    QUIESCE_ACTIVE.store(active, Ordering::Release);
+    QUIESCE_ACTIVE.swap(active, Ordering::SeqCst);
 }
 
 pub fn parked_or_waiting_worker_count() -> u32 {
-    PARKED_WORKERS
-        .load(Ordering::Acquire)
-        .saturating_add(WAITING_WORKERS.load(Ordering::Acquire))
+    distinct_quiesced_workers_status().0
+}
+
+pub fn distinct_quiesced_workers_status() -> (u32, bool) {
+    let _guard = ReentrancyGuard::force_enter();
+    std::sync::atomic::fence(Ordering::SeqCst);
+    let ctl_tid = crate::control::current_control_tid();
+    let main_tid = MAIN_TID.load(Ordering::Acquire);
+    let main_ok = main_tid == 0
+        || main_tid == ctl_tid
+        || is_tid_in_table(main_tid, &PARKED_TID_TABLE)
+        || is_tid_in_table(main_tid, &WAITING_TID_TABLE);
+    let tids: Vec<u32> = WORKER_TIDS
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if tids.is_empty() {
+        return (0, main_ok);
+    }
+    let mut quiesced = 0u32;
+    let mut expected = 0u32;
+    for &tid in &tids {
+        if tid == 0 || tid == ctl_tid {
+            continue;
+        }
+        expected += 1;
+        if is_tid_in_table(tid, &PARKED_TID_TABLE) || is_tid_in_table(tid, &WAITING_TID_TABLE) {
+            quiesced += 1;
+        }
+    }
+    (quiesced, main_ok && quiesced == expected)
 }
 
 pub fn tracked_worker_count() -> u32 {
@@ -147,18 +296,23 @@ unsafe fn call_orig_nt_wait_multi(
 
 #[inline]
 pub fn check_quiesce_barrier() {
-    if QUIESCE_ACTIVE.load(Ordering::Acquire) && !is_in_reentrancy() {
+    if QUIESCE_ACTIVE.load(Ordering::SeqCst) && !is_in_reentrancy() {
         let _g = ReentrancyGuard::force_enter();
+        let tid = unsafe { crate::arena::current_tid_fast() };
+        let slot = record_tid_enter(tid, &PARKED_TID_TABLE, &PARKED_DEPTH_TABLE);
         PARKED_WORKERS.fetch_add(1, Ordering::AcqRel);
-        while QUIESCE_ACTIVE.load(Ordering::Acquire) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        while QUIESCE_ACTIVE.load(Ordering::SeqCst) {
             unsafe {
                 let mut rel_1ms: i64 = -10_000;
                 let _ = call_orig_nt_delay_exec(0, &mut rel_1ms);
             }
         }
+        record_tid_leave(slot, &PARKED_TID_TABLE, &PARKED_DEPTH_TABLE);
         let _ = PARKED_WORKERS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
             Some(v.saturating_sub(1))
         });
+        std::sync::atomic::fence(Ordering::SeqCst);
     }
 }
 
@@ -312,29 +466,47 @@ pub unsafe extern "system" fn hook_nt_wait_for_single_object(
     if !LEDGER_ACTIVE.load(Ordering::Acquire) || is_in_reentrancy() {
         return call_orig_nt_wait_single(handle, alertable, timeout);
     }
-    check_quiesce_barrier();
+    let in_select_poll = std::hint::black_box(is_current_tid_in_select_poll());
+    if !in_select_poll {
+        check_quiesce_barrier();
+    }
     let st = (|| {
-        let _wait_cnt = KernelWaitCounter::enter();
+        let _wait_cnt = if in_select_poll {
+            None
+        } else {
+            Some(KernelWaitCounter::enter())
+        };
 
         if !timeout.is_null() {
             let raw_to = *timeout;
             if raw_to >= 0 {
                 let pid_before = real_current_pid_fast();
                 let st = call_orig_nt_wait_single(handle, alertable, timeout);
-                if real_current_pid_fast() != pid_before && st != 0 && st != 0x0000_0102 {
-                    return call_orig_nt_wait_single(handle, alertable, timeout);
+                if real_current_pid_fast() != pid_before {
+                    if in_select_poll {
+                        return 0xC000_0008_u32 as i32;
+                    }
+                    if st != 0 && st != 0x0000_0102 {
+                        return call_orig_nt_wait_single(handle, alertable, timeout);
+                    }
                 }
                 return st;
             }
             let mut remaining_100ns = -raw_to;
             let slice_100ns: i64 = 200_000;
             while remaining_100ns > 0 {
+                if !in_select_poll && is_quiesce_requested() {
+                    check_quiesce_barrier();
+                }
                 let step = remaining_100ns.min(slice_100ns);
                 let mut rel = -step;
                 let pid_before = real_current_pid_fast();
                 let st = call_orig_nt_wait_single(handle, alertable, &mut rel);
                 let pid_after = real_current_pid_fast();
                 if pid_after != pid_before {
+                    if in_select_poll {
+                        return 0xC000_0008_u32 as i32;
+                    }
                     continue;
                 }
                 if st == 0x0000_0102 {
@@ -347,10 +519,16 @@ pub unsafe extern "system" fn hook_nt_wait_for_single_object(
         } else {
             let slice_100ns: i64 = 200_000;
             loop {
+                if !in_select_poll && is_quiesce_requested() {
+                    check_quiesce_barrier();
+                }
                 let mut rel = -slice_100ns;
                 let pid_before = real_current_pid_fast();
                 let st = call_orig_nt_wait_single(handle, alertable, &mut rel);
                 if real_current_pid_fast() != pid_before {
+                    if in_select_poll {
+                        return 0xC000_0008_u32 as i32;
+                    }
                     continue;
                 }
                 if st == 0x0000_0102 {
@@ -360,7 +538,9 @@ pub unsafe extern "system" fn hook_nt_wait_for_single_object(
             }
         }
     })();
-    check_quiesce_barrier();
+    if !in_select_poll {
+        check_quiesce_barrier();
+    }
     st
 }
 
@@ -374,28 +554,46 @@ pub unsafe extern "system" fn hook_nt_wait_for_multiple_objects(
     if !LEDGER_ACTIVE.load(Ordering::Acquire) || is_in_reentrancy() {
         return call_orig_nt_wait_multi(count, handles, wait_type, alertable, timeout);
     }
-    check_quiesce_barrier();
+    let in_select_poll = std::hint::black_box(is_current_tid_in_select_poll());
+    if !in_select_poll {
+        check_quiesce_barrier();
+    }
     let st = (|| {
-        let _wait_cnt = KernelWaitCounter::enter();
+        let _wait_cnt = if in_select_poll {
+            None
+        } else {
+            Some(KernelWaitCounter::enter())
+        };
 
         if !timeout.is_null() {
             let raw_to = *timeout;
             if raw_to >= 0 {
                 let pid_before = real_current_pid_fast();
                 let st = call_orig_nt_wait_multi(count, handles, wait_type, alertable, timeout);
-                if real_current_pid_fast() != pid_before && st != 0 && st != 0x0000_0102 {
-                    return call_orig_nt_wait_multi(count, handles, wait_type, alertable, timeout);
+                if real_current_pid_fast() != pid_before {
+                    if in_select_poll {
+                        return 0xC000_0008_u32 as i32;
+                    }
+                    if st != 0 && st != 0x0000_0102 {
+                        return call_orig_nt_wait_multi(count, handles, wait_type, alertable, timeout);
+                    }
                 }
                 return st;
             }
             let mut remaining_100ns = -raw_to;
             let slice_100ns: i64 = 200_000;
             while remaining_100ns > 0 {
+                if !in_select_poll && is_quiesce_requested() {
+                    check_quiesce_barrier();
+                }
                 let step = remaining_100ns.min(slice_100ns);
                 let mut rel = -step;
                 let pid_before = real_current_pid_fast();
                 let st = call_orig_nt_wait_multi(count, handles, wait_type, alertable, &mut rel);
                 if real_current_pid_fast() != pid_before {
+                    if in_select_poll {
+                        return 0xC000_0008_u32 as i32;
+                    }
                     continue;
                 }
                 if st == 0x0000_0102 {
@@ -408,10 +606,16 @@ pub unsafe extern "system" fn hook_nt_wait_for_multiple_objects(
         } else {
             let slice_100ns: i64 = 200_000;
             loop {
+                if !in_select_poll && is_quiesce_requested() {
+                    check_quiesce_barrier();
+                }
                 let mut rel = -slice_100ns;
                 let pid_before = real_current_pid_fast();
                 let st = call_orig_nt_wait_multi(count, handles, wait_type, alertable, &mut rel);
                 if real_current_pid_fast() != pid_before {
+                    if in_select_poll {
+                        return 0xC000_0008_u32 as i32;
+                    }
                     continue;
                 }
                 if st == 0x0000_0102 {
@@ -421,7 +625,9 @@ pub unsafe extern "system" fn hook_nt_wait_for_multiple_objects(
             }
         }
     })();
-    check_quiesce_barrier();
+    if !in_select_poll {
+        check_quiesce_barrier();
+    }
     st
 }
 

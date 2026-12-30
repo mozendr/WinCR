@@ -78,8 +78,47 @@ struct ProxySessionState {
     handoff_gen: u64,
     backend_local_sockaddr: Vec<u8>,
     pending_to_backend: VecDeque<u8>,
+    prev_rx_epoch: u64,
+    client_tx_flushed_epoch: u64,
+    prev_quiesced_polls: u32,
     frozen: bool,
     alive: bool,
+}
+
+type ProxyCutoverGate = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
+fn set_cutover_gate(gate: &ProxyCutoverGate, active: bool) {
+    if let Ok(mut g) = gate.0.lock() {
+        *g = active;
+    }
+    if !active {
+        gate.1.notify_all();
+    }
+}
+
+fn wait_cutover_gate_clear(gate: &ProxyCutoverGate, stop_flag: &AtomicBool) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    if let Ok(mut g) = gate.0.lock() {
+        while *g && !stop_flag.load(Ordering::Acquire) && Instant::now() < deadline {
+            match gate.1.wait_timeout(g, Duration::from_millis(25)) {
+                Ok((ng, _)) => g = ng,
+                Err(e) => g = e.into_inner().0,
+            }
+        }
+    }
+}
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 #[derive(Debug, Clone)]
@@ -192,6 +231,8 @@ pub fn start_tcp_stream_proxy_ext(opts: TcpProxyOptions) -> Result<RunningTcpPro
     let sessions: Arc<Mutex<Vec<Arc<Mutex<ProxySessionState>>>>> =
         Arc::new(Mutex::new(Vec::new()));
     let ctl_ready = Arc::new(AtomicBool::new(ctl_pipe_name.is_empty()));
+    let cutover_gate: ProxyCutoverGate =
+        Arc::new((Mutex::new(false), std::sync::Condvar::new()));
 
     let handoff_cfg = Arc::new((
         opts.handoff_bind_ip.clone(),
@@ -201,52 +242,63 @@ pub fn start_tcp_stream_proxy_ext(opts: TcpProxyOptions) -> Result<RunningTcpPro
     let sessions_accept = Arc::clone(&sessions);
     let stop_accept = Arc::clone(&stop_flag);
     let target_for_accept = Arc::clone(&target_addr_live);
+    let gate_accept = Arc::clone(&cutover_gate);
+    let next_session_id = Arc::new( std::sync::atomic::AtomicU64::new(1) );
     let accept_join = std::thread::spawn(move || {
-        let mut next_id = 1u64;
         while !stop_accept.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((client, _)) => {
                     if stop_accept.load(Ordering::Acquire) {
                         break;
                     }
-                    let _ = client.set_nodelay(true);
-                    let _ = client.set_nonblocking(true);
-                    let cur_target = target_for_accept
-                        .lock()
-                        .map(|g| *g)
-                        .unwrap_or(initial_target);
-                    let backend_opt =
-                        TcpStream::connect_timeout(&cur_target, Duration::from_secs(3)).ok();
-                    let mut local_sa = Vec::new();
-                    if let Some(ref b) = backend_opt {
-                        let _ = b.set_nodelay(true);
-                        let _ = b.set_nonblocking(true);
-                        if let Ok(la) = b.local_addr() {
-                            local_sa = encode_sockaddr_bytes(la);
-                        }
-                    }
-                    let sid = next_id;
-                    next_id += 1;
-                    let state = Arc::new(Mutex::new(ProxySessionState {
-                        id: sid,
-                        backend: backend_opt,
-                        prev_backend: None,
-                        pending_backend: None,
-                        pending_local_sockaddr: None,
-                        two_phase_cutover: false,
-                        handoff_gen: 0,
-                        backend_local_sockaddr: local_sa,
-                        pending_to_backend: VecDeque::new(),
-                        frozen: false,
-                        alive: true,
-                    }));
-                    if let Ok(mut list) = sessions_accept.lock() {
-                        list.retain(|s| s.lock().map(|g| g.alive).unwrap_or(false));
-                        list.push(Arc::clone(&state));
-                    }
-                    let stop_sess = Arc::clone(&stop_accept);
+                    let sessions_worker = Arc::clone(&sessions_accept);
+                    let stop_worker = Arc::clone(&stop_accept);
+                    let target_worker = Arc::clone(&target_for_accept);
+                    let gate_worker = Arc::clone(&gate_accept);
+                    let id_gen = Arc::clone(&next_session_id);
                     std::thread::spawn(move || {
-                        run_single_session_loop(client, state, stop_sess);
+                        wait_cutover_gate_clear(&gate_worker, &stop_worker);
+                        if stop_worker.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let _ = client.set_nodelay(true);
+                        let _ = client.set_nonblocking(true);
+                        let cur_target = target_worker
+                            .lock()
+                            .map(|g| *g)
+                            .unwrap_or(initial_target);
+                        let backend_opt =
+                            TcpStream::connect_timeout(&cur_target, Duration::from_secs(3)).ok();
+                        let mut local_sa = Vec::new();
+                        if let Some(ref b) = backend_opt {
+                            let _ = b.set_nodelay(true);
+                            let _ = b.set_nonblocking(true);
+                            if let Ok(la) = b.local_addr() {
+                                local_sa = encode_sockaddr_bytes(la);
+                            }
+                        }
+                        let sid = id_gen.fetch_add(1, Ordering::Relaxed);
+                        let state = Arc::new(Mutex::new(ProxySessionState {
+                            id: sid,
+                            backend: backend_opt,
+                            prev_backend: None,
+                            pending_backend: None,
+                            pending_local_sockaddr: None,
+                            two_phase_cutover: false,
+                            handoff_gen: 0,
+                            backend_local_sockaddr: local_sa,
+                            pending_to_backend: VecDeque::new(),
+                            prev_rx_epoch: 0,
+                            client_tx_flushed_epoch: 0,
+                            prev_quiesced_polls: 0,
+                            frozen: false,
+                            alive: true,
+                        }));
+                        if let Ok(mut list) = sessions_worker.lock() {
+                            list.retain(|s| s.lock().map(|g| g.alive).unwrap_or(false));
+                            list.push(Arc::clone(&state));
+                        }
+                        run_single_session_loop(client, state, stop_worker);
                     });
                 }
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
@@ -266,12 +318,14 @@ pub fn start_tcp_stream_proxy_ext(opts: TcpProxyOptions) -> Result<RunningTcpPro
         let pipe_for_thread = ctl_pipe_name.clone();
         let target_ctl = Arc::clone(&target_addr_live);
         let hcfg_ctl = Arc::clone(&handoff_cfg);
+        let gate_ctl = Arc::clone(&cutover_gate);
         Some(std::thread::spawn(move || unsafe {
             run_proxy_control_pipe(
                 &pipe_for_thread,
                 sessions_ctl,
                 target_ctl,
                 hcfg_ctl,
+                gate_ctl,
                 stop_ctl,
                 ready_ctl,
             );
@@ -290,9 +344,18 @@ pub fn start_tcp_stream_proxy_ext(opts: TcpProxyOptions) -> Result<RunningTcpPro
         let stop_t = Arc::clone(&stop_flag);
         let target_t = Arc::clone(&target_addr_live);
         let hcfg_t = Arc::clone(&handoff_cfg);
+        let gate_t = Arc::clone(&cutover_gate);
         let tok_t = opts.ctl_token.clone();
         let j = std::thread::spawn(move || {
-            run_proxy_control_tcp(ctl_listener, tok_t, sessions_t, target_t, hcfg_t, stop_t);
+            run_proxy_control_tcp(
+                ctl_listener,
+                tok_t,
+                sessions_t,
+                target_t,
+                hcfg_t,
+                gate_t,
+                stop_t,
+            );
         });
         (Some(bound_ctl), Some(j))
     } else {
@@ -408,6 +471,8 @@ fn run_single_session_loop(
         }
 
         let mut to_client: Vec<u8> = Vec::new();
+        let mut observed_prev_rx_epoch: Option<u64> = None;
+        let mut prev_idle_poll = false;
         if let Ok(mut st) = state.lock() {
             if !st.frozen {
                 let mut drop_backend = false;
@@ -462,10 +527,18 @@ fn run_single_session_loop(
                     match prev_b.read(&mut bbuf) {
                         Ok(n) if n > 0 => {
                             did_io = true;
+                            st.prev_rx_epoch = st.prev_rx_epoch.wrapping_add(1);
+                            st.prev_quiesced_polls = 0;
+                            observed_prev_rx_epoch = Some(st.prev_rx_epoch);
                             to_client.extend_from_slice(&bbuf[..n]);
                         }
-                        _ => {}
+                        Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
+                        _ => {
+                            prev_idle_poll = true;
+                        }
                     }
+                } else {
+                    prev_idle_poll = true;
                 }
             }
         }
@@ -478,6 +551,17 @@ fn run_single_session_loop(
                 st.pending_backend = None;
             }
             break;
+        }
+        if let Some(flushed_ep) = observed_prev_rx_epoch {
+            if let Ok(mut st) = state.lock() {
+                st.client_tx_flushed_epoch = flushed_ep;
+            }
+        } else if prev_idle_poll {
+            if let Ok(mut st) = state.lock() {
+                if st.client_tx_flushed_epoch == st.prev_rx_epoch {
+                    st.prev_quiesced_polls = st.prev_quiesced_polls.saturating_add(1);
+                }
+            }
         }
 
         if !did_io {
@@ -496,32 +580,38 @@ fn run_single_session_loop(
 fn prepare_handoff_sessions(
     sessions: &Arc<Mutex<Vec<Arc<Mutex<ProxySessionState>>>>>,
     handoff_cfg: &(Option<String>, Option<String>),
+    cutover_gate: &ProxyCutoverGate,
     two_phase: bool,
 ) -> Result<Vec<ProxyHandoffSession>> {
+    if two_phase {
+        set_cutover_gate(cutover_gate, true);
+    }
     let active_list: Vec<Arc<Mutex<ProxySessionState>>> = {
         let mut guard = sessions.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|s| s.lock().map(|g| g.alive).unwrap_or(false));
         guard.clone()
     };
 
-    let mut out = Vec::with_capacity(active_list.len());
+    struct PreboundHandoff {
+        sess_arc: Arc<Mutex<ProxySessionState>>,
+        listener: TcpListener,
+        handoff_port: u16,
+        advertised_ip: String,
+    }
+
+    let mut prebound: Vec<PreboundHandoff> = Vec::with_capacity(active_list.len());
     for sess_arc in active_list {
-        let mut st = sess_arc.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.alive {
-            continue;
-        }
-        st.handoff_gen = st.handoff_gen.wrapping_add(1);
-        let expected_gen = st.handoff_gen;
-        st.frozen = true;
-        st.two_phase_cutover = two_phase;
-        st.pending_backend = None;
-        st.pending_local_sockaddr = None;
-        if st.backend.is_some() {
-            st.prev_backend = st.backend.take();
-        }
-        let is_v6 = st.backend_local_sockaddr.len() >= 28
-            && u16::from_le_bytes([st.backend_local_sockaddr[0], st.backend_local_sockaddr[1]])
-                == 23;
+        let is_v6 = {
+            let st = sess_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.alive {
+                continue;
+            }
+            st.backend_local_sockaddr.len() >= 28
+                && u16::from_le_bytes([
+                    st.backend_local_sockaddr[0],
+                    st.backend_local_sockaddr[1],
+                ]) == 23
+        };
         let bind_spec = if let Some(ref bip) = handoff_cfg.0 {
             format!("{bip}:0")
         } else if is_v6 {
@@ -529,15 +619,28 @@ fn prepare_handoff_sessions(
         } else {
             "127.0.0.1:0".to_string()
         };
-        let handoff_listener = TcpListener::bind(&bind_spec)
+        let bind_res = TcpListener::bind(&bind_spec)
             .or_else(|_| {
                 if is_v6 {
                     TcpListener::bind("[::1]:0")
                 } else {
                     TcpListener::bind("127.0.0.1:0")
                 }
-            })?;
-        let bound_handoff = handoff_listener.local_addr()?;
+            })
+            .and_then(|l| {
+                l.set_nonblocking(true)?;
+                let ba = l.local_addr()?;
+                Ok((l, ba))
+            });
+        let (handoff_listener, bound_handoff) = match bind_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                if two_phase {
+                    set_cutover_gate(cutover_gate, false);
+                }
+                return Err(e.into());
+            }
+        };
         let handoff_port = bound_handoff.port();
         let advertised_ip = handoff_cfg
             .1
@@ -554,13 +657,37 @@ fn prepare_handoff_sessions(
                     bound_handoff.ip().to_string()
                 }
             });
-        handoff_listener.set_nonblocking(true)?;
+        prebound.push(PreboundHandoff {
+            sess_arc,
+            listener: handoff_listener,
+            handoff_port,
+            advertised_ip,
+        });
+    }
+
+    let mut out = Vec::with_capacity(prebound.len());
+    for item in prebound {
+        let mut st = item.sess_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.alive {
+            continue;
+        }
+        st.handoff_gen = st.handoff_gen.wrapping_add(1);
+        let expected_gen = st.handoff_gen;
+        st.frozen = true;
+        st.two_phase_cutover = two_phase;
+        st.pending_backend = None;
+        st.pending_local_sockaddr = None;
+        st.prev_quiesced_polls = 0;
+        if st.backend.is_some() {
+            st.prev_backend = st.backend.take();
+        }
         let token = generate_handshake_token(st.id);
         let peer_sa = st.backend_local_sockaddr.clone();
         let buffered = st.pending_to_backend.len();
         drop(st);
 
-        let sess_for_handoff = Arc::clone(&sess_arc);
+        let handoff_listener = item.listener;
+        let sess_for_handoff = Arc::clone(&item.sess_arc);
         std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(20);
             while Instant::now() < deadline {
@@ -579,13 +706,10 @@ fn prepare_handoff_sessions(
                         if new_backend.read_exact(&mut tok_buf).is_ok() && tok_buf == token {
                             let _ = new_backend.set_nodelay(true);
                             let _ = new_backend.set_nonblocking(true);
-                            let new_peer_sa = if remote_addr.ip().is_loopback() {
-                                encode_sockaddr_bytes(remote_addr)
-                            } else if let Ok(la) = new_backend.local_addr() {
-                                encode_sockaddr_bytes(la)
-                            } else {
-                                encode_sockaddr_bytes(remote_addr)
-                            };
+                            let new_peer_sa = new_backend
+                                .local_addr()
+                                .map(encode_sockaddr_bytes)
+                                .unwrap_or_else(|_| encode_sockaddr_bytes(remote_addr));
                             if let Ok(mut guard) = sess_for_handoff.lock() {
                                 if guard.handoff_gen == expected_gen {
                                     if guard.two_phase_cutover {
@@ -618,8 +742,8 @@ fn prepare_handoff_sessions(
 
         out.push(ProxyHandoffSession {
             backend_peer_sockaddr: peer_sa,
-            handoff_port,
-            handoff_ip: advertised_ip,
+            handoff_port: item.handoff_port,
+            handoff_ip: item.advertised_ip,
             handshake_token: token,
             buffered_client_bytes: buffered,
         });
@@ -632,6 +756,7 @@ fn dispatch_proxy_control_req(
     sessions: &Arc<Mutex<Vec<Arc<Mutex<ProxySessionState>>>>>,
     target_addr_live: &Arc<Mutex<SocketAddr>>,
     handoff_cfg: &(Option<String>, Option<String>),
+    cutover_gate: &ProxyCutoverGate,
     stop_flag: &Arc<AtomicBool>,
 ) -> ProxyControlResp {
     match req {
@@ -655,19 +780,72 @@ fn dispatch_proxy_control_req(
             }
         }
         ProxyControlReq::FreezeAndPrepareHandoff => {
-            match prepare_handoff_sessions(sessions, handoff_cfg, false) {
+            match prepare_handoff_sessions(sessions, handoff_cfg, cutover_gate, false) {
                 Ok(list) => ProxyControlResp::HandoffReady { sessions: list },
                 Err(e) => ProxyControlResp::Error(e.to_string()),
             }
         }
         ProxyControlReq::PrepareMigrationCutover => {
-            match prepare_handoff_sessions(sessions, handoff_cfg, true) {
+            match prepare_handoff_sessions(sessions, handoff_cfg, cutover_gate, true) {
                 Ok(list) => ProxyControlResp::HandoffReady { sessions: list },
                 Err(e) => ProxyControlResp::Error(e.to_string()),
             }
         }
         ProxyControlReq::DrainPrevBackendTx => {
-            std::thread::sleep(Duration::from_millis(8));
+            if let Ok(list) = sessions.lock() {
+                for s in list.iter() {
+                    if let Ok(mut g) = s.lock() {
+                        if g.alive && g.two_phase_cutover {
+                            g.prev_quiesced_polls = 0;
+                        }
+                    }
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let mut all_drained = true;
+                if let Ok(list) = sessions.lock() {
+                    for s in list.iter() {
+                        if let Ok(g) = s.lock() {
+                            if g.alive
+                                && g.two_phase_cutover
+                                && (g.client_tx_flushed_epoch != g.prev_rx_epoch
+                                    || g.prev_quiesced_polls < 4)
+                            {
+                                all_drained = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if all_drained {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            ProxyControlResp::Ack
+        }
+        ProxyControlReq::VerifyMigrationCutoverReady { new_target } => {
+            if let Some(ref spec) = new_target {
+                if !spec.trim().is_empty() {
+                    if let Err(e) = parse_socket_spec(spec) {
+                        return ProxyControlResp::Error(e.to_string());
+                    }
+                }
+            }
+            if let Ok(mut list) = sessions.lock() {
+                list.retain(|s| s.lock().map(|g| g.alive).unwrap_or(false));
+                for s in list.iter() {
+                    if let Ok(g) = s.lock() {
+                        if g.alive && g.two_phase_cutover && g.pending_backend.is_none() {
+                            return ProxyControlResp::Error(
+                                "migration commit rejected: active session missing authenticated candidate backend"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+            }
             ProxyControlResp::Ack
         }
         ProxyControlReq::CommitMigrationCutover { new_target } => {
@@ -711,6 +889,7 @@ fn dispatch_proxy_control_req(
                     *tgt = sa;
                 }
             }
+            set_cutover_gate(cutover_gate, false);
             ProxyControlResp::Ack
         }
         ProxyControlReq::AbortHandoff => {
@@ -730,10 +909,12 @@ fn dispatch_proxy_control_req(
                     }
                 }
             }
+            set_cutover_gate(cutover_gate, false);
             ProxyControlResp::Ack
         }
         ProxyControlReq::Shutdown => {
             stop_flag.store(true, Ordering::Release);
+            set_cutover_gate(cutover_gate, false);
             ProxyControlResp::Ack
         }
     }
@@ -745,53 +926,74 @@ fn run_proxy_control_tcp(
     sessions: Arc<Mutex<Vec<Arc<Mutex<ProxySessionState>>>>>,
     target_addr_live: Arc<Mutex<SocketAddr>>,
     handoff_cfg: Arc<(Option<String>, Option<String>)>,
+    cutover_gate: ProxyCutoverGate,
     stop_flag: Arc<AtomicBool>,
 ) {
+    let active_workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     while !stop_flag.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((mut stream, _)) => {
                 if stop_flag.load(Ordering::Acquire) {
                     break;
                 }
-                let _ = stream.set_nodelay(true);
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-                let mut hdr = [0u8; 4];
-                if stream.read_exact(&mut hdr).is_err() {
+                if active_workers.load(Ordering::Acquire) >= 16 {
                     continue;
                 }
-                let flen = u32::from_le_bytes(hdr) as usize;
-                if flen == 0 || flen > 4 * 1024 * 1024 {
-                    continue;
-                }
-                let mut body = vec![0u8; flen];
-                if stream.read_exact(&mut body).is_err() {
-                    continue;
-                }
-                let resp = match decode_frame::<(Option<String>, ProxyControlReq)>(&body) {
-                    Ok((got_tok, req)) => {
-                        let authed = match expected_token.as_deref() {
-                            Some(exp) if !exp.is_empty() => got_tok.as_deref() == Some(exp),
-                            _ => true,
-                        };
-                        if !authed {
-                            ProxyControlResp::Error("proxy TCP control token rejected".into())
-                        } else {
-                            dispatch_proxy_control_req(
-                                req,
-                                &sessions,
-                                &target_addr_live,
-                                &handoff_cfg,
-                                &stop_flag,
-                            )
+                active_workers.fetch_add(1, Ordering::AcqRel);
+                let workers_ref = Arc::clone(&active_workers);
+                let exp_tok = expected_token.clone();
+                let sess_ref = Arc::clone(&sessions);
+                let tgt_ref = Arc::clone(&target_addr_live);
+                let hcfg_ref = Arc::clone(&handoff_cfg);
+                let gate_ref = Arc::clone(&cutover_gate);
+                let stop_ref = Arc::clone(&stop_flag);
+                std::thread::spawn(move || {
+                    let _ = stream.set_nodelay(true);
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                    let mut hdr = [0u8; 4];
+                    if stream.read_exact(&mut hdr).is_ok() {
+                        let flen = u32::from_le_bytes(hdr) as usize;
+                        if flen > 0 && flen <= 4 * 1024 * 1024 {
+                            let mut body = vec![0u8; flen];
+                            if stream.read_exact(&mut body).is_ok() {
+                                let resp = match decode_frame::<(Option<String>, ProxyControlReq)>(
+                                    &body,
+                                ) {
+                                    Ok((got_tok, req)) => {
+                                        let authed = match exp_tok.as_deref() {
+                                            Some(exp) if !exp.is_empty() => got_tok
+                                                .as_deref()
+                                                .map(|g| constant_time_str_eq(exp, g))
+                                                .unwrap_or(false),
+                                            _ => true,
+                                        };
+                                        if !authed {
+                                            ProxyControlResp::Error(
+                                                "proxy TCP control token rejected".into(),
+                                            )
+                                        } else {
+                                            dispatch_proxy_control_req(
+                                                req,
+                                                &sess_ref,
+                                                &tgt_ref,
+                                                &hcfg_ref,
+                                                &gate_ref,
+                                                &stop_ref,
+                                            )
+                                        }
+                                    }
+                                    Err(e) => ProxyControlResp::Error(e.to_string()),
+                                };
+                                if let Ok(frame) = encode_frame(&resp) {
+                                    let _ = stream.write_all(&frame);
+                                }
+                            }
                         }
                     }
-                    Err(e) => ProxyControlResp::Error(e.to_string()),
-                };
-                if let Ok(frame) = encode_frame(&resp) {
-                    let _ = stream.write_all(&frame);
-                }
+                    workers_ref.fetch_sub(1, Ordering::AcqRel);
+                });
             }
             Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(3));
@@ -808,6 +1010,7 @@ unsafe fn run_proxy_control_pipe(
     sessions: Arc<Mutex<Vec<Arc<Mutex<ProxySessionState>>>>>,
     target_addr_live: Arc<Mutex<SocketAddr>>,
     handoff_cfg: Arc<(Option<String>, Option<String>)>,
+    cutover_gate: ProxyCutoverGate,
     stop_flag: Arc<AtomicBool>,
     ready_flag: Arc<AtomicBool>,
 ) {
@@ -855,7 +1058,14 @@ unsafe fn run_proxy_control_pipe(
             }
         }
         if connected {
-            handle_proxy_ctl_client(pipe, &sessions, &target_addr_live, &handoff_cfg, &stop_flag);
+            handle_proxy_ctl_client(
+                pipe,
+                &sessions,
+                &target_addr_live,
+                &handoff_cfg,
+                &cutover_gate,
+                &stop_flag,
+            );
             let _ = FlushFileBuffers(pipe);
             let _ = DisconnectNamedPipe(pipe);
         }
@@ -871,6 +1081,7 @@ unsafe fn handle_proxy_ctl_client(
     sessions: &Arc<Mutex<Vec<Arc<Mutex<ProxySessionState>>>>>,
     target_addr_live: &Arc<Mutex<SocketAddr>>,
     handoff_cfg: &(Option<String>, Option<String>),
+    cutover_gate: &ProxyCutoverGate,
     stop_flag: &Arc<AtomicBool>,
 ) {
     let mut len_buf = [0u8; 4];
@@ -893,7 +1104,14 @@ unsafe fn handle_proxy_ctl_client(
     }
 
     let resp = match decode_frame::<ProxyControlReq>(&payload) {
-        Ok(req) => dispatch_proxy_control_req(req, sessions, target_addr_live, handoff_cfg, stop_flag),
+        Ok(req) => dispatch_proxy_control_req(
+            req,
+            sessions,
+            target_addr_live,
+            handoff_cfg,
+            cutover_gate,
+            stop_flag,
+        ),
         Err(e) => ProxyControlResp::Error(e.to_string()),
     };
 

@@ -1,7 +1,7 @@
 use crate::absolutize_path;
 use crate::capture::{
     capture_migration_precopy_delta_in_memory, capture_migration_round0_in_memory,
-    freeze_and_capture_migration_cutover_in_memory,
+    freeze_and_capture_migration_cutover_in_memory, preflight_inspect_migration_source,
 };
 use crate::cuda_broker::GpuWeightBroker;
 use crate::handles::{reconstruct_handles_exact_ext, HandleRestoreReport};
@@ -58,9 +58,14 @@ use windows::Win32::System::Threading::{
 };
 
 const MIGRATE_WIRE_MAGIC: [u8; 8] = *b"WINCRMIG";
-const MIGRATE_WIRE_VERSION: u16 = 1;
+const MIGRATE_WIRE_VERSION: u16 = 2;
 const EXTENT_SLICE_BYTES: usize = 256 * 1024;
 const GPU_WIRE_SLICE_BYTES: usize = 64 * 1024;
+const DIRTY_BATCH_PAGES: usize = 512;
+const MAX_PREAUTH_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const MAX_POSTAUTH_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const MAX_TOTAL_STAGED_RAM_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_SEALED_GPU_WIRE_BYTES: usize = 32 * 1024 * 1024 * 1024;
 const MIGRATION_SHM_HEADER_BYTES: usize = 65536;
 const VIEW_SHARE_INHERIT: u32 = 1;
 
@@ -263,6 +268,7 @@ enum MigrationWireMsg {
         exe_blake3: [u8; 32],
         working_dir: String,
         modules: Vec<ModuleRecord>,
+        app_module_hashes: Vec<(String, [u8; 32])>,
         has_cuda: bool,
         portable_cuda_ptx: bool,
     },
@@ -291,22 +297,59 @@ enum MigrationWireMsg {
         bytes: Vec<u8>,
     },
     Round0Seal,
-    Round0Ack,
-    PrecopyRound {
+    Round0Ack {
+        brokered_extents: Vec<(u32, [u8; 16])>,
+    },
+    PrecopyUnmap {
         round: usize,
         unmapped_extents: Vec<(u64, u64)>,
+    },
+    PrecopyDirtyBatch {
+        round: usize,
         dirty_pages: Vec<WireDirtyPage>,
+    },
+    PrecopyRoundEnd {
+        round: usize,
     },
     PrecopyAck {
         round: usize,
         applied_pages: usize,
     },
+    CutoverUnmap {
+        unmapped_extents: Vec<(u64, u64)>,
+    },
+    CutoverDirtyBatch {
+        dirty_pages: Vec<WireDirtyPage>,
+    },
+    CutoverPrivateAllocBegin {
+        alloc_idx: usize,
+        allocation_base: u64,
+        reserve_size: u64,
+        guard_spans: Vec<GuardSpanMeta>,
+        spans: Vec<(u64, u32, u32, usize)>,
+    },
+    CutoverPrivateSpanSlice {
+        alloc_idx: usize,
+        span_idx: usize,
+        offset: usize,
+        bytes: Vec<u8>,
+    },
+    CutoverImageDataBegin {
+        total_len: usize,
+    },
+    CutoverImageDataSlice {
+        offset: usize,
+        bytes: Vec<u8>,
+    },
+    CutoverGpuMutableBegin {
+        total_len: usize,
+    },
+    CutoverGpuMutableSlice {
+        offset: usize,
+        bytes: Vec<u8>,
+    },
     CutoverBegin {
         metadata: ImageMetadata,
-        final_dirty_pages: Vec<WireDirtyPage>,
-        non_image_private_allocs: Vec<WirePrivateAlloc>,
-        image_data_payload: Vec<u8>,
-        gpu_mutable_payload: Vec<u8>,
         proxy_sessions: Vec<ProxyHandoffSession>,
     },
     DestinationReady {
@@ -354,7 +397,7 @@ fn write_wire_msg(stream: &mut TcpStream, msg: &MigrationWireMsg) -> Result<u64>
     Ok((hdr.len() + body.len()) as u64)
 }
 
-fn read_wire_msg(stream: &mut TcpStream) -> Result<MigrationWireMsg> {
+fn read_wire_msg_bounded(stream: &mut TcpStream, max_len: usize) -> Result<MigrationWireMsg> {
     let mut hdr = [0u8; 46];
     stream
         .read_exact(&mut hdr)
@@ -367,12 +410,15 @@ fn read_wire_msg(stream: &mut TcpStream) -> Result<MigrationWireMsg> {
         bail!("unsupported migration wire version {ver}");
     }
     let blen = u32::from_le_bytes([hdr[10], hdr[11], hdr[12], hdr[13]]) as usize;
-    if blen == 0 || blen > 512 * 1024 * 1024 {
-        bail!("invalid migration wire frame length {blen}");
+    if blen == 0 || blen > max_len {
+        bail!("invalid migration wire frame length {blen} (limit {max_len})");
     }
     let mut expected_digest = [0u8; 32];
     expected_digest.copy_from_slice(&hdr[14..46]);
-    let mut body = vec![0u8; blen];
+    let mut body = Vec::new();
+    body.try_reserve_exact(blen)
+        .context("allocating migration wire frame buffer")?;
+    body.resize(blen, 0);
     stream
         .read_exact(&mut body)
         .context("reading migration wire payload")?;
@@ -380,6 +426,10 @@ fn read_wire_msg(stream: &mut TcpStream) -> Result<MigrationWireMsg> {
         bail!("BLAKE3 integrity mismatch on migration wire frame");
     }
     bincode::deserialize(&body).context("deserializing migration wire payload")
+}
+
+fn read_wire_msg(stream: &mut TcpStream) -> Result<MigrationWireMsg> {
+    read_wire_msg_bounded(stream, MAX_POSTAUTH_FRAME_BYTES)
 }
 
 fn parse_socket_addr_spec(spec: &str) -> Result<SocketAddr> {
@@ -401,30 +451,47 @@ fn to_wide_z(s: &str) -> Vec<u16> {
 struct StagedRamExtent {
     allocation_base: u64,
     size: u64,
+    extent_gen: u64,
     executable: bool,
     section_handle: AutoHandle,
     staging_view: *mut u8,
 }
 
 impl StagedRamExtent {
-    fn create(allocation_base: u64, size: u64, executable: bool) -> Result<Self> {
+    fn create(
+        allocation_base: u64,
+        size: u64,
+        extent_gen: u64,
+        executable: bool,
+    ) -> Result<Self> {
         let aligned_sz = align_up_4k(size).max(4096);
-        let sec_prot = if executable {
-            PAGE_EXECUTE_READWRITE
-        } else {
-            PAGE_READWRITE
-        };
-        let h_sec = unsafe {
+        let h_sec_res = unsafe {
             CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
                 None,
-                sec_prot,
+                PAGE_EXECUTE_READWRITE,
                 (aligned_sz >> 32) as u32,
                 (aligned_sz & 0xFFFF_FFFF) as u32,
                 PCWSTR::null(),
             )
         }
-        .with_context(|| {
+        .or_else(|e| {
+            if executable {
+                Err(e)
+            } else {
+                unsafe {
+                    CreateFileMappingW(
+                        INVALID_HANDLE_VALUE,
+                        None,
+                        PAGE_READWRITE,
+                        (aligned_sz >> 32) as u32,
+                        (aligned_sz & 0xFFFF_FFFF) as u32,
+                        PCWSTR::null(),
+                    )
+                }
+            }
+        });
+        let h_sec = h_sec_res.with_context(|| {
             format!(
                 "CreateFileMappingW(SEC_COMMIT) failed for staged extent 0x{:x} ({aligned_sz} bytes)",
                 allocation_base
@@ -441,6 +508,7 @@ impl StagedRamExtent {
         Ok(Self {
             allocation_base,
             size: aligned_sz,
+            extent_gen,
             executable,
             section_handle: auto_sec,
             staging_view: mv.Value as *mut u8,
@@ -786,37 +854,22 @@ pub fn migrate_process_live(opts: &MigrateSendOptions) -> Result<MigrateSendRece
 
     let mut wire_bytes: u64 = 0;
 
-    let mut r0 = capture_migration_round0_in_memory(opts.pid)?;
-    if opts.portable_cuda_ptx {
-        if let Some(ref gs) = r0.sealed_gpu_state {
-            for m in &gs.modules {
-                let is_ptx = !m.image_bytes.is_empty()
-                    && !m.image_bytes.starts_with(b"\x7fELF")
-                    && String::from_utf8_lossy(&m.image_bytes).contains(".version");
-                if !is_ptx {
-                    bail!(
-                        "CUDA module 0x{:x} is a raw device-specific ELF cubin without portable PTX",
-                        m.canonical_mod
-                    );
-                }
-            }
-        }
-    }
-
+    let preflight = preflight_inspect_migration_source(opts.pid)?;
     wire_bytes += write_wire_msg(
         &mut stream,
         &MigrationWireMsg::Hello {
             auth_token: opts.auth_token.clone(),
-            os_version: r0.os_version.clone(),
-            os_build: r0.os_build,
+            os_version: preflight.os_version,
+            os_build: preflight.os_build,
             arch: "x86_64".into(),
             source_pid: opts.pid,
-            exe_path: r0.exe_path.clone(),
-            exe_size: r0.exe_size,
-            exe_blake3: r0.exe_blake3,
-            working_dir: r0.working_dir.clone(),
-            modules: r0.modules.clone(),
-            has_cuda: r0.sealed_gpu_state.is_some(),
+            exe_path: preflight.exe_path,
+            exe_size: preflight.exe_size,
+            exe_blake3: preflight.exe_blake3,
+            working_dir: preflight.working_dir,
+            modules: preflight.modules,
+            app_module_hashes: preflight.app_module_hashes,
+            has_cuda: preflight.has_cuda,
             portable_cuda_ptx: opts.portable_cuda_ptx,
         },
     )?;
@@ -827,6 +880,24 @@ pub fn migrate_process_live(opts: &MigrateSendOptions) -> Result<MigrateSendRece
             bail!("migration receiver rejected preflight: {reason}");
         }
         other => bail!("unexpected migration preflight response: {other:?}"),
+    }
+
+    let mut r0 = capture_migration_round0_in_memory(opts.pid)?;
+    if opts.portable_cuda_ptx {
+        if let Some(ref gs) = r0.sealed_gpu_state {
+            for m in &gs.modules {
+                let is_ptx = !m.image_bytes.is_empty()
+                    && !m.image_bytes.starts_with(b"\x7fELF")
+                    && String::from_utf8_lossy(&m.image_bytes).contains(".version")
+                    && String::from_utf8_lossy(&m.image_bytes).contains(".target");
+                if !is_ptx {
+                    bail!(
+                        "CUDA module 0x{:x} is a raw device-specific ELF cubin without portable PTX",
+                        m.canonical_mod
+                    );
+                }
+            }
+        }
     }
 
     let mut round0_cow_bytes = 0u64;
@@ -857,6 +928,8 @@ pub fn migrate_process_live(opts: &MigrateSendOptions) -> Result<MigrateSendRece
         }
         round0_cow_bytes += aligned_sz;
     }
+    r0.cow_extents.clear();
+    r0.cow_extents.shrink_to_fit();
 
     let mut round0_sealed_gpu_bytes = 0u64;
     if let Some(ref gs) = r0.sealed_gpu_state {
@@ -881,10 +954,18 @@ pub fn migrate_process_live(opts: &MigrateSendOptions) -> Result<MigrateSendRece
         }
         round0_sealed_gpu_bytes = r0.sealed_gpu_payload.len() as u64;
     }
+    r0.sealed_gpu_payload.clear();
+    r0.sealed_gpu_payload.shrink_to_fit();
 
     wire_bytes += write_wire_msg(&mut stream, &MigrationWireMsg::Round0Seal)?;
     match read_wire_msg(&mut stream)? {
-        MigrationWireMsg::Round0Ack => {}
+        MigrationWireMsg::Round0Ack { brokered_extents } => {
+            r0.parent_gpu_hints.retain(|h| {
+                brokered_extents
+                    .iter()
+                    .any(|&(eid, ref lin)| eid == h.extent_id && *lin == h.lineage_id)
+            });
+        }
         other => bail!("unexpected Round 0 ack response: {other:?}"),
     }
 
@@ -897,6 +978,15 @@ pub fn migrate_process_live(opts: &MigrateSendOptions) -> Result<MigrateSendRece
         }
         let delta = capture_migration_precopy_delta_in_memory(opts.pid, &mut r0.baseline)?;
         let dirty_cnt = delta.dirty_pages.len();
+        if !delta.unmapped_extents.is_empty() {
+            wire_bytes += write_wire_msg(
+                &mut stream,
+                &MigrationWireMsg::PrecopyUnmap {
+                    round: r,
+                    unmapped_extents: delta.unmapped_extents,
+                },
+            )?;
+        }
         let wire_pages: Vec<WireDirtyPage> = delta
             .dirty_pages
             .into_iter()
@@ -906,14 +996,16 @@ pub fn migrate_process_live(opts: &MigrateSendOptions) -> Result<MigrateSendRece
                 bytes: dp.bytes,
             })
             .collect();
-        wire_bytes += write_wire_msg(
-            &mut stream,
-            &MigrationWireMsg::PrecopyRound {
-                round: r,
-                unmapped_extents: delta.unmapped_extents,
-                dirty_pages: wire_pages,
-            },
-        )?;
+        for batch in wire_pages.chunks(DIRTY_BATCH_PAGES) {
+            wire_bytes += write_wire_msg(
+                &mut stream,
+                &MigrationWireMsg::PrecopyDirtyBatch {
+                    round: r,
+                    dirty_pages: batch.to_vec(),
+                },
+            )?;
+        }
+        wire_bytes += write_wire_msg(&mut stream, &MigrationWireMsg::PrecopyRoundEnd { round: r })?;
         match read_wire_msg(&mut stream)? {
             MigrationWireMsg::PrecopyAck { .. } => {}
             other => bail!("unexpected PrecopyAck response: {other:?}"),
@@ -971,11 +1063,14 @@ pub fn migrate_process_live(opts: &MigrateSendOptions) -> Result<MigrateSendRece
     let mut after_suspend = || -> Result<()> {
         if proxy_cutover_armed.load(Ordering::Acquire) {
             if let Some(ref pctl) = opts.tcp_proxy_ctl {
-                let _ = send_proxy_control_rpc_auto(
+                let dresp = send_proxy_control_rpc_auto(
                     pctl,
                     opts.tcp_proxy_token.as_deref(),
                     &ProxyControlReq::DrainPrevBackendTx,
-                );
+                )?;
+                if let ProxyControlResp::Error(msg) = dresp {
+                    bail!("proxy DrainPrevBackendTx failed: {msg}");
+                }
             }
         }
         Ok(())
@@ -990,6 +1085,15 @@ pub fn migrate_process_live(opts: &MigrateSendOptions) -> Result<MigrateSendRece
     );
     proxy_guard.armed = proxy_cutover_armed.load(Ordering::Acquire);
     let (mut cut, mut frozen_guard) = cut_capture_res?;
+
+    if !cut.metadata.unmapped_extents.is_empty() {
+        wire_bytes += write_wire_msg(
+            &mut stream,
+            &MigrationWireMsg::CutoverUnmap {
+                unmapped_extents: cut.metadata.unmapped_extents.clone(),
+            },
+        )?;
+    }
 
     for new_ext in &cut.new_cow_extents {
         let aligned_sz = align_up_4k(new_ext.bytes.len() as u64);
@@ -1072,16 +1176,96 @@ pub fn migrate_process_live(opts: &MigrateSendOptions) -> Result<MigrateSendRece
             bytes: dp.bytes,
         })
         .collect();
+    for batch in wire_final_dirty.chunks(DIRTY_BATCH_PAGES) {
+        wire_bytes += write_wire_msg(
+            &mut stream,
+            &MigrationWireMsg::CutoverDirtyBatch {
+                dirty_pages: batch.to_vec(),
+            },
+        )?;
+    }
+
+    for (alloc_idx, pa) in wire_priv_allocs.iter().enumerate() {
+        let span_metas: Vec<(u64, u32, u32, usize)> = pa
+            .committed_spans
+            .iter()
+            .map(|sp| (sp.base, sp.protect, sp.allocation_protect, sp.bytes.len()))
+            .collect();
+        wire_bytes += write_wire_msg(
+            &mut stream,
+            &MigrationWireMsg::CutoverPrivateAllocBegin {
+                alloc_idx,
+                allocation_base: pa.allocation_base,
+                reserve_size: pa.reserve_size,
+                guard_spans: pa.guard_spans.clone(),
+                spans: span_metas,
+            },
+        )?;
+        for (span_idx, sp) in pa.committed_spans.iter().enumerate() {
+            let mut off = 0usize;
+            while off < sp.bytes.len() {
+                let end = (off + EXTENT_SLICE_BYTES).min(sp.bytes.len());
+                wire_bytes += write_wire_msg(
+                    &mut stream,
+                    &MigrationWireMsg::CutoverPrivateSpanSlice {
+                        alloc_idx,
+                        span_idx,
+                        offset: off,
+                        bytes: sp.bytes[off..end].to_vec(),
+                    },
+                )?;
+                off = end;
+            }
+        }
+    }
+
+    if !cut.image_data_payload.is_empty() {
+        wire_bytes += write_wire_msg(
+            &mut stream,
+            &MigrationWireMsg::CutoverImageDataBegin {
+                total_len: cut.image_data_payload.len(),
+            },
+        )?;
+        let mut off = 0usize;
+        while off < cut.image_data_payload.len() {
+            let end = (off + EXTENT_SLICE_BYTES).min(cut.image_data_payload.len());
+            wire_bytes += write_wire_msg(
+                &mut stream,
+                &MigrationWireMsg::CutoverImageDataSlice {
+                    offset: off,
+                    bytes: cut.image_data_payload[off..end].to_vec(),
+                },
+            )?;
+            off = end;
+        }
+    }
+
+    if !cut.gpu_mutable_payload.is_empty() {
+        wire_bytes += write_wire_msg(
+            &mut stream,
+            &MigrationWireMsg::CutoverGpuMutableBegin {
+                total_len: cut.gpu_mutable_payload.len(),
+            },
+        )?;
+        let mut off = 0usize;
+        while off < cut.gpu_mutable_payload.len() {
+            let end = (off + EXTENT_SLICE_BYTES).min(cut.gpu_mutable_payload.len());
+            wire_bytes += write_wire_msg(
+                &mut stream,
+                &MigrationWireMsg::CutoverGpuMutableSlice {
+                    offset: off,
+                    bytes: cut.gpu_mutable_payload[off..end].to_vec(),
+                },
+            )?;
+            off = end;
+        }
+    }
 
     let proxy_sessions_count = proxy_sessions.len();
     wire_bytes += write_wire_msg(
         &mut stream,
         &MigrationWireMsg::CutoverBegin {
             metadata: cut.metadata,
-            final_dirty_pages: wire_final_dirty,
-            non_image_private_allocs: wire_priv_allocs,
-            image_data_payload: cut.image_data_payload,
-            gpu_mutable_payload: cut.gpu_mutable_payload,
             proxy_sessions,
         },
     )?;
@@ -1144,18 +1328,18 @@ pub fn migrate_process_live(opts: &MigrateSendOptions) -> Result<MigrateSendRece
         });
     }
 
+    let computed_new_target = new_listen_port.map(|p| SocketAddr::new(dest_sa.ip(), p).to_string());
     if proxy_guard.armed {
         if let Some(ref pctl) = opts.tcp_proxy_ctl {
-            let new_target = new_listen_port.map(|p| SocketAddr::new(dest_sa.ip(), p).to_string());
-            let cresp = send_proxy_control_rpc_auto(
+            let vresp = send_proxy_control_rpc_auto(
                 pctl,
                 opts.tcp_proxy_token.as_deref(),
-                &ProxyControlReq::CommitMigrationCutover { new_target },
+                &ProxyControlReq::VerifyMigrationCutoverReady {
+                    new_target: computed_new_target.clone(),
+                },
             );
-            match cresp {
-                Ok(ProxyControlResp::Ack) => {
-                    proxy_guard.armed = false;
-                }
+            match vresp {
+                Ok(ProxyControlResp::Ack) => {}
                 Ok(ProxyControlResp::Error(msg)) => {
                     let _ = write_wire_msg(&mut stream, &MigrationWireMsg::DecisionAbort);
                     let _ = send_proxy_control_rpc_auto(
@@ -1165,7 +1349,7 @@ pub fn migrate_process_live(opts: &MigrateSendOptions) -> Result<MigrateSendRece
                     );
                     proxy_guard.armed = false;
                     frozen_guard.abort_and_resume();
-                    bail!("proxy CommitMigrationCutover rejected (source rolled back cleanly): {msg}");
+                    bail!("proxy cutover readiness verification rejected (source rolled back cleanly): {msg}");
                 }
                 other => {
                     let _ = write_wire_msg(&mut stream, &MigrationWireMsg::DecisionAbort);
@@ -1176,16 +1360,38 @@ pub fn migrate_process_live(opts: &MigrateSendOptions) -> Result<MigrateSendRece
                     );
                     proxy_guard.armed = false;
                     frozen_guard.abort_and_resume();
-                    bail!("unexpected proxy CommitMigrationCutover response: {other:?}");
+                    bail!("unexpected proxy VerifyMigrationCutoverReady response: {other:?}");
                 }
             }
         }
     }
 
+    frozen_guard.fence_before_commit();
     wire_bytes += write_wire_msg(&mut stream, &MigrationWireMsg::DecisionCommit)?;
-    match read_wire_msg(&mut stream)? {
-        MigrationWireMsg::ActivatedAck => {}
-        other => bail!("unexpected ActivatedAck response after commit: {other:?}"),
+    match read_wire_msg(&mut stream) {
+        Ok(MigrationWireMsg::ActivatedAck) => {}
+        other => {
+            proxy_guard.armed = false;
+            bail!(
+                "indeterminate commit state waiting for ActivatedAck (source left suspended to prevent dual execution): {other:?}"
+            );
+        }
+    }
+
+    if proxy_guard.armed {
+        proxy_guard.armed = false;
+        if let Some(ref pctl) = opts.tcp_proxy_ctl {
+            let cresp = send_proxy_control_rpc_auto(
+                pctl,
+                opts.tcp_proxy_token.as_deref(),
+                &ProxyControlReq::CommitMigrationCutover {
+                    new_target: computed_new_target,
+                },
+            )?;
+            if let ProxyControlResp::Error(msg) = cresp {
+                bail!("proxy CommitMigrationCutover failed after destination activation: {msg}");
+            }
+        }
     }
     let cutover_downtime_ms = t_cutover.elapsed().as_millis() as u64;
     frozen_guard.commit_and_retire()?;
@@ -1218,6 +1424,7 @@ fn resolve_destination_exe_and_modules(
     expected_exe_size: u64,
     expected_exe_blake3: &[u8; 32],
     modules: &[ModuleRecord],
+    app_module_hashes: &[(String, [u8; 32])],
 ) -> Result<(PathBuf, Vec<(String, String)>)> {
     let cand_exe = match &opts.exe_override {
         Some(p) => absolutize_path(p)?,
@@ -1305,16 +1512,25 @@ fn resolve_destination_exe_and_modules(
                 m.full_path
             );
         };
-        if m.file_size > 0 {
-            if let Ok(meta) = fs::metadata(&found) {
-                if meta.len() != m.file_size {
-                    bail!(
-                        "destination application module size mismatch for {}: {} != {}",
-                        found.display(),
-                        meta.len(),
-                        m.file_size
-                    );
-                }
+        let found_bytes = fs::read(&found)
+            .with_context(|| format!("reading destination application module {}", found.display()))?;
+        if m.file_size > 0 && found_bytes.len() as u64 != m.file_size {
+            bail!(
+                "destination application module size mismatch for {}: {} != {}",
+                found.display(),
+                found_bytes.len(),
+                m.file_size
+            );
+        }
+        if let Some((_, exp_digest)) = app_module_hashes
+            .iter()
+            .find(|(bname, _)| bname == &m.basename_lower)
+        {
+            if *blake3::hash(&found_bytes).as_bytes() != *exp_digest {
+                bail!(
+                    "destination application module BLAKE3 mismatch for {}",
+                    found.display()
+                );
             }
         }
         overrides.push((m.basename_lower.clone(), found.display().to_string()));
@@ -1444,7 +1660,7 @@ fn handle_incoming_migration_stream(
     let abs_dll = absolutize_path(&opts.runtime_dll)?;
 
     let (source_pid, resolved_exe, module_overrides, allow_portable_cuda) =
-        match read_wire_msg(&mut stream)? {
+        match read_wire_msg_bounded(&mut stream, MAX_PREAUTH_FRAME_BYTES)? {
             MigrationWireMsg::Hello {
                 auth_token,
                 os_build,
@@ -1454,6 +1670,7 @@ fn handle_incoming_migration_stream(
                 exe_size,
                 exe_blake3,
                 modules,
+                app_module_hashes,
                 portable_cuda_ptx,
                 ..
             } => {
@@ -1489,6 +1706,7 @@ fn handle_incoming_migration_stream(
                     exe_size,
                     &exe_blake3,
                     &modules,
+                    &app_module_hashes,
                 ) {
                     Ok((exe_p, ovs)) => {
                         let _ = write_wire_msg(&mut stream, &MigrationWireMsg::HelloAccept)?;
@@ -1523,11 +1741,19 @@ fn handle_incoming_migration_stream(
             MigrationWireMsg::ExtentDefine {
                 allocation_base,
                 size,
+                extent_gen,
                 executable,
                 ..
             } => {
-                let staged = StagedRamExtent::create(allocation_base, size, executable)?;
-                cow_bytes_staged += staged.size;
+                let next_total = cow_bytes_staged
+                    .checked_add(align_up_4k(size).max(4096))
+                    .ok_or_else(|| anyhow::anyhow!("staged RAM total size overflow"))?;
+                if next_total > MAX_TOTAL_STAGED_RAM_BYTES {
+                    bail!("incoming staged RAM exceeds destination staging limit");
+                }
+                let staged =
+                    StagedRamExtent::create(allocation_base, size, extent_gen, executable)?;
+                cow_bytes_staged = next_total;
                 staged_extents.insert(allocation_base, staged);
             }
             MigrationWireMsg::ExtentSlice {
@@ -1544,7 +1770,14 @@ fn handle_incoming_migration_stream(
                 state,
                 total_payload_len,
             } => {
-                sealed_gpu_buf = vec![0u8; total_payload_len];
+                if total_payload_len > MAX_SEALED_GPU_WIRE_BYTES {
+                    bail!("incoming sealed GPU payload exceeds destination limit");
+                }
+                sealed_gpu_buf = Vec::new();
+                sealed_gpu_buf
+                    .try_reserve_exact(total_payload_len)
+                    .context("allocating sealed GPU staging buffer")?;
+                sealed_gpu_buf.resize(total_payload_len, 0);
                 sealed_gpu_state_opt = Some(state);
             }
             MigrationWireMsg::SealedGpuSlice { offset, bytes } => {
@@ -1561,39 +1794,48 @@ fn handle_incoming_migration_stream(
         }
     }
 
-    let sealed_gpu_bytes_preloaded = sealed_gpu_buf.len() as u64;
     let gpu_broker = if let Some(ref sgs) = sealed_gpu_state_opt {
         GpuWeightBroker::try_from_in_memory_sealed(sgs, &sealed_gpu_buf, allow_portable_cuda)?
     } else {
         None
     };
+    let sealed_gpu_bytes_preloaded = gpu_broker
+        .as_ref()
+        .map(|b| b.shared_weights_bytes)
+        .unwrap_or(0);
+    let brokered_extents = gpu_broker
+        .as_ref()
+        .map(|b| b.brokered_extent_lineages())
+        .unwrap_or_default();
     sealed_gpu_buf.clear();
     sealed_gpu_buf.shrink_to_fit();
 
-    write_wire_msg(&mut stream, &MigrationWireMsg::Round0Ack)?;
+    write_wire_msg(
+        &mut stream,
+        &MigrationWireMsg::Round0Ack { brokered_extents },
+    )?;
 
     let mut precopy_rounds = 0usize;
     let mut precopy_dirty_pages_applied = 0usize;
-    let mut cutover_msg_opt: Option<(
-        ImageMetadata,
-        Vec<WireDirtyPage>,
-        Vec<WirePrivateAlloc>,
-        Vec<u8>,
-        Vec<u8>,
-        Vec<ProxyHandoffSession>,
-    )> = None;
+    let mut round_applied_acc = 0usize;
+    let mut cutover_dirty_pages_applied = 0usize;
+    let mut non_image_private_allocs: Vec<WirePrivateAlloc> = Vec::new();
+    let mut image_data_payload: Vec<u8> = Vec::new();
+    let mut gpu_mutable_payload: Vec<u8> = Vec::new();
+    let mut cutover_meta_opt: Option<(ImageMetadata, Vec<ProxyHandoffSession>)> = None;
 
-    while cutover_msg_opt.is_none() {
+    while cutover_meta_opt.is_none() {
         match read_wire_msg(&mut stream)? {
-            MigrationWireMsg::PrecopyRound {
-                round,
-                unmapped_extents,
-                dirty_pages,
+            MigrationWireMsg::PrecopyUnmap {
+                unmapped_extents, ..
             } => {
                 for (ubase, _) in unmapped_extents {
-                    staged_extents.remove(&ubase);
+                    if let Some(removed) = staged_extents.remove(&ubase) {
+                        cow_bytes_staged = cow_bytes_staged.saturating_sub(removed.size);
+                    }
                 }
-                let mut applied = 0usize;
+            }
+            MigrationWireMsg::PrecopyDirtyBatch { dirty_pages, .. } => {
                 for dp in &dirty_pages {
                     if dp.bytes.len() != PAGE_SIZE as usize {
                         bail!("invalid dirty page byte length {}", dp.bytes.len());
@@ -1605,15 +1847,23 @@ fn handle_incoming_migration_stream(
                             break;
                         }
                     }
-                    if let Some(eb) = owner_base {
-                        if let Some(ext) = staged_extents.get_mut(&eb) {
-                            ext.write_slice(dp.page_va - eb, &dp.bytes)?;
-                            applied += 1;
-                        }
+                    let Some(eb) = owner_base else {
+                        bail!(
+                            "pre-copy dirty page 0x{:x} has no matching staged extent owner",
+                            dp.page_va
+                        );
+                    };
+                    if let Some(ext) = staged_extents.get_mut(&eb) {
+                        ext.write_slice(dp.page_va - eb, &dp.bytes)?;
+                        round_applied_acc += 1;
                     }
                 }
+            }
+            MigrationWireMsg::PrecopyRoundEnd { round } => {
                 precopy_rounds += 1;
-                precopy_dirty_pages_applied += applied;
+                precopy_dirty_pages_applied += round_applied_acc;
+                let applied = round_applied_acc;
+                round_applied_acc = 0;
                 write_wire_msg(
                     &mut stream,
                     &MigrationWireMsg::PrecopyAck {
@@ -1622,14 +1872,32 @@ fn handle_incoming_migration_stream(
                     },
                 )?;
             }
+            MigrationWireMsg::CutoverUnmap { unmapped_extents } => {
+                for (ubase, _) in unmapped_extents {
+                    if let Some(removed) = staged_extents.remove(&ubase) {
+                        cow_bytes_staged = cow_bytes_staged.saturating_sub(removed.size);
+                    }
+                }
+            }
             MigrationWireMsg::ExtentDefine {
                 allocation_base,
                 size,
+                extent_gen,
                 executable,
                 ..
             } => {
-                let staged = StagedRamExtent::create(allocation_base, size, executable)?;
-                cow_bytes_staged += staged.size;
+                if let Some(prev) = staged_extents.remove(&allocation_base) {
+                    cow_bytes_staged = cow_bytes_staged.saturating_sub(prev.size);
+                }
+                let next_total = cow_bytes_staged
+                    .checked_add(align_up_4k(size).max(4096))
+                    .ok_or_else(|| anyhow::anyhow!("staged RAM total size overflow"))?;
+                if next_total > MAX_TOTAL_STAGED_RAM_BYTES {
+                    bail!("incoming cutover staged RAM exceeds destination limit");
+                }
+                let staged =
+                    StagedRamExtent::create(allocation_base, size, extent_gen, executable)?;
+                cow_bytes_staged = next_total;
                 staged_extents.insert(allocation_base, staged);
             }
             MigrationWireMsg::ExtentSlice {
@@ -1645,57 +1913,168 @@ fn handle_incoming_migration_stream(
                 };
                 ext.write_slice(offset, &bytes)?;
             }
+            MigrationWireMsg::CutoverDirtyBatch { dirty_pages } => {
+                for dp in &dirty_pages {
+                    if dp.bytes.len() != PAGE_SIZE as usize {
+                        bail!("invalid cutover dirty page size {}", dp.bytes.len());
+                    }
+                    let mut owner_base = None;
+                    for (&ebase, ext) in &staged_extents {
+                        if dp.page_va >= ebase && dp.page_va + PAGE_SIZE <= ebase + ext.size {
+                            owner_base = Some(ebase);
+                            break;
+                        }
+                    }
+                    let Some(eb) = owner_base else {
+                        bail!(
+                            "cutover dirty page 0x{:x} has no matching staged extent owner",
+                            dp.page_va
+                        );
+                    };
+                    if let Some(ext) = staged_extents.get_mut(&eb) {
+                        ext.write_slice(dp.page_va - eb, &dp.bytes)?;
+                        cutover_dirty_pages_applied += 1;
+                    }
+                }
+            }
+            MigrationWireMsg::CutoverPrivateAllocBegin {
+                alloc_idx,
+                allocation_base,
+                reserve_size,
+                guard_spans,
+                spans,
+            } => {
+                if alloc_idx != non_image_private_allocs.len() {
+                    bail!("out-of-order CutoverPrivateAllocBegin index {alloc_idx}");
+                }
+                let mut committed_spans = Vec::with_capacity(spans.len());
+                for &(base, protect, allocation_protect, slen) in &spans {
+                    if slen > 2 * 1024 * 1024 * 1024 {
+                        bail!("excessive cutover private span size {slen}");
+                    }
+                    let mut buf = Vec::new();
+                    buf.try_reserve_exact(slen)
+                        .context("allocating cutover private span")?;
+                    buf.resize(slen, 0);
+                    committed_spans.push(WirePrivateSpan {
+                        base,
+                        protect,
+                        allocation_protect,
+                        bytes: buf,
+                    });
+                }
+                non_image_private_allocs.push(WirePrivateAlloc {
+                    allocation_base,
+                    reserve_size,
+                    guard_spans,
+                    committed_spans,
+                });
+            }
+            MigrationWireMsg::CutoverPrivateSpanSlice {
+                alloc_idx,
+                span_idx,
+                offset,
+                bytes,
+            } => {
+                let sp = non_image_private_allocs
+                    .get_mut(alloc_idx)
+                    .and_then(|pa| pa.committed_spans.get_mut(span_idx))
+                    .ok_or_else(|| anyhow::anyhow!("invalid cutover private span index"))?;
+                let end = offset
+                    .checked_add(bytes.len())
+                    .ok_or_else(|| anyhow::anyhow!("private span slice overflow"))?;
+                if end > sp.bytes.len() {
+                    bail!("private span slice exceeds declared span size");
+                }
+                sp.bytes[offset..end].copy_from_slice(&bytes);
+            }
+            MigrationWireMsg::CutoverImageDataBegin { total_len } => {
+                if total_len > 2 * 1024 * 1024 * 1024 {
+                    bail!("excessive cutover image data size {total_len}");
+                }
+                image_data_payload = Vec::new();
+                image_data_payload
+                    .try_reserve_exact(total_len)
+                    .context("allocating cutover image data buffer")?;
+                image_data_payload.resize(total_len, 0);
+            }
+            MigrationWireMsg::CutoverImageDataSlice { offset, bytes } => {
+                let end = offset
+                    .checked_add(bytes.len())
+                    .ok_or_else(|| anyhow::anyhow!("image data slice overflow"))?;
+                if end > image_data_payload.len() {
+                    bail!("image data slice exceeds declared total size");
+                }
+                image_data_payload[offset..end].copy_from_slice(&bytes);
+            }
+            MigrationWireMsg::CutoverGpuMutableBegin { total_len } => {
+                if total_len > MAX_SEALED_GPU_WIRE_BYTES {
+                    bail!("excessive cutover mutable GPU payload size {total_len}");
+                }
+                gpu_mutable_payload = Vec::new();
+                gpu_mutable_payload
+                    .try_reserve_exact(total_len)
+                    .context("allocating cutover mutable GPU buffer")?;
+                gpu_mutable_payload.resize(total_len, 0);
+            }
+            MigrationWireMsg::CutoverGpuMutableSlice { offset, bytes } => {
+                let end = offset
+                    .checked_add(bytes.len())
+                    .ok_or_else(|| anyhow::anyhow!("mutable GPU slice overflow"))?;
+                if end > gpu_mutable_payload.len() {
+                    bail!("mutable GPU slice exceeds declared total size");
+                }
+                gpu_mutable_payload[offset..end].copy_from_slice(&bytes);
+            }
             MigrationWireMsg::CutoverBegin {
                 metadata,
-                final_dirty_pages,
-                non_image_private_allocs,
-                image_data_payload,
-                gpu_mutable_payload,
                 proxy_sessions,
             } => {
-                cutover_msg_opt = Some((
-                    metadata,
-                    final_dirty_pages,
-                    non_image_private_allocs,
-                    image_data_payload,
-                    gpu_mutable_payload,
-                    proxy_sessions,
-                ));
+                cutover_meta_opt = Some((metadata, proxy_sessions));
             }
             other => bail!("unexpected wire frame before cutover: {other:?}"),
         }
     }
 
-    let (
-        mut metadata,
-        final_dirty_pages,
-        non_image_private_allocs,
-        image_data_payload,
-        gpu_mutable_payload,
-        proxy_sessions,
-    ) = cutover_msg_opt.unwrap();
+    let (mut metadata, proxy_sessions) = cutover_meta_opt.unwrap();
 
-    for &(ubase, _) in &metadata.unmapped_extents {
-        staged_extents.remove(&ubase);
+    for cm in &mut metadata.cow_extents {
+        let has_exec_upd = metadata.protection_updates.iter().any(|&(b, sz, p)| {
+            b >= cm.allocation_base
+                && b.saturating_add(sz) <= cm.allocation_base.saturating_add(cm.size)
+                && (p & 0xF0) != 0
+        }) || cm.sub_protections.iter().any(|sp| (sp.protect & 0xF0) != 0);
+        if has_exec_upd {
+            cm.executable = true;
+            if let Some(st) = staged_extents.get_mut(&cm.allocation_base) {
+                st.executable = true;
+            }
+        }
     }
 
-    let mut cutover_dirty_pages_applied = 0usize;
-    for dp in &final_dirty_pages {
-        if dp.bytes.len() != PAGE_SIZE as usize {
-            bail!("invalid cutover dirty page size {}", dp.bytes.len());
-        }
-        let mut owner_base = None;
-        for (&ebase, ext) in &staged_extents {
-            if dp.page_va >= ebase && dp.page_va + PAGE_SIZE <= ebase + ext.size {
-                owner_base = Some(ebase);
-                break;
-            }
-        }
-        if let Some(eb) = owner_base {
-            if let Some(ext) = staged_extents.get_mut(&eb) {
-                ext.write_slice(dp.page_va - eb, &dp.bytes)?;
-                cutover_dirty_pages_applied += 1;
-            }
+    if staged_extents.len() != metadata.cow_extents.len() {
+        bail!(
+            "destination staged RAM inventory count {} does not match frozen manifest count {}",
+            staged_extents.len(),
+            metadata.cow_extents.len()
+        );
+    }
+    for cm in &metadata.cow_extents {
+        let Some(st) = staged_extents.get(&cm.allocation_base) else {
+            bail!(
+                "missing staged RAM extent 0x{:x} required by frozen manifest",
+                cm.allocation_base
+            );
+        };
+        if st.size != align_up_4k(cm.size).max(4096) || st.extent_gen != cm.extent_gen {
+            bail!(
+                "staged RAM extent 0x{:x} metadata mismatch (size 0x{:x} vs 0x{:x}, gen {} vs {})",
+                cm.allocation_base,
+                st.size,
+                cm.size,
+                st.extent_gen,
+                cm.extent_gen
+            );
         }
     }
 
@@ -1872,22 +2251,38 @@ fn handle_incoming_migration_stream(
             bail!("unable to spawn collision-free destination child VA layout");
         };
 
+        let mut expected_gpu_shared_bytes = 0u64;
         if let Some(ref broker) = gpu_broker {
-            let specs = match broker.build_specs_for_child(child.h_process) {
-                Ok(s) => s,
-                Err(e) => {
+            let live_gpu_set: HashSet<(u32, u64, u64, [u8; 16])> = metadata
+                .gpu_state
+                .as_ref()
+                .map(|gs| {
+                    gs.extents
+                        .iter()
+                        .filter(|e| e.immutable_sealed)
+                        .map(|e| (e.extent_id, e.dptr, e.size, e.lineage_id))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (specs, exported_bytes) =
+                match broker.build_specs_for_live_extents(child.h_process, &live_gpu_set) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        unsafe {
+                            let _ = TerminateProcess(child.h_process, 1);
+                        }
+                        return Err(e);
+                    }
+                };
+            expected_gpu_shared_bytes = exported_bytes;
+            if !specs.is_empty() {
+                let specs_bytes = serde_json::to_vec(&specs)?;
+                if let Err(e) = host_shm.write_shared_gpu_specs(&specs_bytes) {
                     unsafe {
                         let _ = TerminateProcess(child.h_process, 1);
                     }
                     return Err(e);
                 }
-            };
-            let specs_bytes = serde_json::to_vec(&specs)?;
-            if let Err(e) = host_shm.write_shared_gpu_specs(&specs_bytes) {
-                unsafe {
-                    let _ = TerminateProcess(child.h_process, 1);
-                }
-                return Err(e);
             }
         }
 
@@ -2289,20 +2684,18 @@ fn handle_incoming_migration_stream(
             }
             bail!("destination CUDA restore failed: {gpu_err}");
         }
-        if let Some(ref broker) = gpu_broker {
-            if broker.shared_weights_bytes > 0
-                && (inproc_rep.gpu_shared_imported_bytes != broker.shared_weights_bytes
-                    || inproc_rep.gpu_shared_imported_extents == 0)
-            {
-                unsafe {
-                    let _ = TerminateProcess(child.h_process, 1);
-                }
-                bail!(
-                    "destination shared CUDA weight import mismatch: {} != {}",
-                    inproc_rep.gpu_shared_imported_bytes,
-                    broker.shared_weights_bytes
-                );
+        if expected_gpu_shared_bytes > 0
+            && (inproc_rep.gpu_shared_imported_bytes != expected_gpu_shared_bytes
+                || inproc_rep.gpu_shared_imported_extents == 0)
+        {
+            unsafe {
+                let _ = TerminateProcess(child.h_process, 1);
             }
+            bail!(
+                "destination shared CUDA weight import mismatch: {} != {}",
+                inproc_rep.gpu_shared_imported_bytes,
+                expected_gpu_shared_bytes
+            );
         }
 
         for slot in inproc_rep
@@ -2345,10 +2738,16 @@ fn handle_incoming_migration_stream(
             );
         }
 
-        let new_listen_port = handle_fidelity
-            .socket_ephemeral_fallbacks
+        let new_listen_port = inproc_rep
+            .restored_listen_ports
             .first()
-            .map(|&(_, port)| port);
+            .copied()
+            .or_else(|| {
+                handle_fidelity
+                    .socket_ephemeral_fallbacks
+                    .first()
+                    .map(|&(_, port)| port)
+            });
 
         Ok((
             child,

@@ -627,6 +627,7 @@ pub(crate) unsafe fn install_runtime_core(mode: RuntimeInitMode) -> Result<(), &
     }
 
     MinHook::enable_all_hooks().map_err(|_| "MinHook::enable_all_hooks failed")?;
+    ledger::register_main_tid(arena::current_tid_fast());
     set_hooks_active(true);
     set_ledger_active(true);
     cuda::try_install_if_nvcuda_present();

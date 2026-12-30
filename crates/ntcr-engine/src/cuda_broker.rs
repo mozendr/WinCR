@@ -180,6 +180,7 @@ struct BrokeredExtent {
     extent_id: u32,
     dptr: u64,
     size: u64,
+    lineage_id: [u8; 16],
     phys_handle: u64,
     export: ExportedShareHandle,
 }
@@ -551,6 +552,7 @@ impl GpuWeightBroker {
                     extent_id: ext.extent_id,
                     dptr: ext.dptr,
                     size: ext.size,
+                    lineage_id: ext.lineage_id,
                     phys_handle: phys,
                     export,
                 });
@@ -846,6 +848,7 @@ impl GpuWeightBroker {
                     extent_id: ext.extent_id,
                     dptr: ext.dptr,
                     size: ext.size,
+                    lineage_id: ext.lineage_id,
                     phys_handle: phys,
                     export,
                 });
@@ -853,6 +856,75 @@ impl GpuWeightBroker {
 
             Ok(Some(broker))
         }
+    }
+
+    pub fn brokered_extent_lineages(&self) -> Vec<(u32, [u8; 16])> {
+        self.extents
+            .iter()
+            .map(|e| (e.extent_id, e.lineage_id))
+            .collect()
+    }
+
+    pub fn build_specs_for_live_extents(
+        &self,
+        child_process: HANDLE,
+        live_extents: &std::collections::HashSet<(u32, u64, u64, [u8; 16])>,
+    ) -> Result<(Vec<SharedGpuExtentSpec>, u64)> {
+        let mut specs = Vec::with_capacity(self.extents.len());
+        let mut duplicated_remote: Vec<HANDLE> = Vec::new();
+        let mut exported_bytes = 0u64;
+        for ext in &self.extents {
+            if !live_extents.contains(&(ext.extent_id, ext.dptr, ext.size, ext.lineage_id)) {
+                continue;
+            }
+            let handle_kind = match ext.export {
+                ExportedShareHandle::Win32Nt(raw_h) => {
+                    let mut dup_in_child = HANDLE::default();
+                    let ok = unsafe {
+                        DuplicateHandle(
+                            GetCurrentProcess(),
+                            HANDLE(raw_h as *mut c_void),
+                            child_process,
+                            &mut dup_in_child,
+                            0,
+                            false,
+                            DUPLICATE_SAME_ACCESS,
+                        )
+                    };
+                    if let Err(e) = ok {
+                        for prev in duplicated_remote {
+                            unsafe {
+                                let _ = DuplicateHandle(
+                                    child_process,
+                                    prev,
+                                    HANDLE::default(),
+                                    null_mut(),
+                                    0,
+                                    false,
+                                    DUPLICATE_CLOSE_SOURCE,
+                                );
+                            }
+                        }
+                        return Err(e).context("DuplicateHandle(Win32 CUDA VMM handle) failed");
+                    }
+                    duplicated_remote.push(dup_in_child);
+                    SharedGpuHandleKind::Win32NtHandle {
+                        duplicated_handle_value: dup_in_child.0 as u64,
+                    }
+                }
+                ExportedShareHandle::Win32Kmt(kmt) => {
+                    SharedGpuHandleKind::Win32KmtHandle { kmt_handle: kmt }
+                }
+            };
+            exported_bytes += ext.size;
+            specs.push(SharedGpuExtentSpec {
+                extent_id: ext.extent_id,
+                dptr: ext.dptr,
+                size: ext.size,
+                handle: handle_kind,
+            });
+        }
+        Ok((specs, exported_bytes))
     }
 
     pub fn build_specs_for_child(

@@ -6,7 +6,8 @@ use std::path::Path;
 use thiserror::Error;
 
 pub const IMAGE_MAGIC: [u8; 8] = *b"NTCRIMG1";
-pub const IMAGE_VERSION: u32 = 4;
+pub const IMAGE_VERSION: u32 = 5;
+pub const LEGACY_IMAGE_VERSION_V4: u32 = 4;
 pub const HEADER_SIZE: usize = 96;
 
 pub const FLAG_INCREMENTAL: u32 = 1 << 0;
@@ -157,7 +158,7 @@ impl FileHeader {
             return Err(FormatError::InvalidMagic);
         }
         let version = u32::from_le_bytes(buf[8..12].try_into().unwrap());
-        if version != IMAGE_VERSION {
+        if version != IMAGE_VERSION && version != LEGACY_IMAGE_VERSION_V4 {
             return Err(FormatError::UnsupportedVersion(version));
         }
         let flags = u32::from_le_bytes(buf[12..16].try_into().unwrap());
@@ -660,6 +661,103 @@ pub struct ConsoleStateRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct ModuleRecordV4 {
+    full_path: String,
+    basename_lower: String,
+    base: u64,
+    size: u64,
+    pe_timestamp: u32,
+    file_size: u64,
+    tier: ModuleTier,
+    security_cookie_va: Option<u64>,
+    security_cookie_value: Option<u64>,
+    tls_index_va: Option<u64>,
+    tls_template_len: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ImageMetadataV4 {
+    manifest: ImageManifest,
+    modules: Vec<ModuleRecordV4>,
+    threads: Vec<ThreadRecord>,
+    handles: Vec<HandleRecord>,
+    bootstrap_heap_chunks: Vec<BootstrapHeapChunk>,
+    cow_extents: Vec<CowExtentMeta>,
+    private_allocations: Vec<PrivateAllocationMeta>,
+    private_payload_section_id: Option<u32>,
+    incremental_parent: Option<IncrementalParentRef>,
+    dirty_pages: Vec<DirtyPageMeta>,
+    incremental_payload_section_id: Option<u32>,
+    unmapped_extents: Vec<(u64, u64)>,
+    protection_updates: Vec<(u64, u64, u32)>,
+    iocp_associations: Vec<IocpAssociationRecord>,
+    queued_iocp_packets: Vec<QueuedIocpPacketRecord>,
+    wait_completion_packets: Vec<WaitCompletionPacketRecord>,
+    pending_accept_ex: Vec<PendingAcceptExRecord>,
+    pending_wsa_recv: Vec<PendingWsaRecvRecord>,
+    shared_sections: Vec<SharedSectionBlobRecord>,
+    shared_section_views: Vec<SharedSectionViewRecord>,
+    console_state: Option<ConsoleStateRecord>,
+    frozen_native_heaps: Vec<u64>,
+    frozen_heap_ranges: Vec<(u64, u64)>,
+    crt_fds: Vec<CrtFdRecord>,
+    late_attach_warnings: Vec<String>,
+    gpu_state: Option<GpuCheckpointState>,
+    tree_manifest: Option<ProcessTreeManifest>,
+}
+
+impl From<ImageMetadataV4> for ImageMetadata {
+    fn from(v4: ImageMetadataV4) -> Self {
+        Self {
+            manifest: v4.manifest,
+            modules: v4
+                .modules
+                .into_iter()
+                .map(|m| ModuleRecord {
+                    full_path: m.full_path,
+                    basename_lower: m.basename_lower,
+                    base: m.base,
+                    size: m.size,
+                    pe_timestamp: m.pe_timestamp,
+                    file_size: m.file_size,
+                    tier: m.tier,
+                    security_cookie_va: m.security_cookie_va,
+                    security_cookie_value: m.security_cookie_value,
+                    tls_index_va: m.tls_index_va,
+                    tls_template_len: m.tls_template_len,
+                    text_blake3: [0u8; 32],
+                })
+                .collect(),
+            threads: v4.threads,
+            handles: v4.handles,
+            bootstrap_heap_chunks: v4.bootstrap_heap_chunks,
+            cow_extents: v4.cow_extents,
+            private_allocations: v4.private_allocations,
+            private_payload_section_id: v4.private_payload_section_id,
+            incremental_parent: v4.incremental_parent,
+            dirty_pages: v4.dirty_pages,
+            incremental_payload_section_id: v4.incremental_payload_section_id,
+            unmapped_extents: v4.unmapped_extents,
+            protection_updates: v4.protection_updates,
+            iocp_associations: v4.iocp_associations,
+            queued_iocp_packets: v4.queued_iocp_packets,
+            wait_completion_packets: v4.wait_completion_packets,
+            pending_accept_ex: v4.pending_accept_ex,
+            pending_wsa_recv: v4.pending_wsa_recv,
+            shared_sections: v4.shared_sections,
+            shared_section_views: v4.shared_section_views,
+            console_state: v4.console_state,
+            frozen_native_heaps: v4.frozen_native_heaps,
+            frozen_heap_ranges: v4.frozen_heap_ranges,
+            crt_fds: v4.crt_fds,
+            late_attach_warnings: v4.late_attach_warnings,
+            gpu_state: v4.gpu_state,
+            tree_manifest: v4.tree_manifest,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageMetadata {
     pub manifest: ImageManifest,
     pub modules: Vec<ModuleRecord>,
@@ -1117,7 +1215,14 @@ pub fn load_and_verify(path: &Path, verify_all_payloads: bool) -> Result<Verifie
                 file.seek(SeekFrom::Start(entry.file_offset))?;
                 let mut meta_buf = vec![0u8; entry.byte_len as usize];
                 file.read_exact(&mut meta_buf)?;
-                metadata_opt = Some(bincode::deserialize(&meta_buf).context("deserializing metadata")?);
+                let decoded_meta = if header.version == LEGACY_IMAGE_VERSION_V4 {
+                    let v4: ImageMetadataV4 = bincode::deserialize(&meta_buf)
+                        .context("deserializing legacy v4 metadata")?;
+                    ImageMetadata::from(v4)
+                } else {
+                    bincode::deserialize(&meta_buf).context("deserializing v5 metadata")?
+                };
+                metadata_opt = Some(decoded_meta);
             }
         }
     }
@@ -1287,6 +1392,85 @@ mod tests {
         let bad_path = dir.join("corrupt.ntcr");
         std::fs::write(&bad_path, &raw).unwrap();
         assert!(load_and_verify(&bad_path, true).is_err());
+
+        let v4_meta = ImageMetadataV4 {
+            manifest: sample_manifest(),
+            modules: vec![ModuleRecordV4 {
+                full_path: r"C:\Windows\System32\ntdll.dll".into(),
+                basename_lower: "ntdll.dll".into(),
+                base: 0x7FF8_0000_0000,
+                size: 0x20_0000,
+                pe_timestamp: 123,
+                file_size: 2048,
+                tier: ModuleTier::Substrate,
+                security_cookie_va: Some(0x7FF8_0010_0000),
+                security_cookie_value: Some(0x1122_3344_5566_7788),
+                tls_index_va: None,
+                tls_template_len: 0,
+            }],
+            threads: vec![],
+            handles: vec![],
+            bootstrap_heap_chunks: vec![],
+            cow_extents: vec![],
+            private_allocations: vec![],
+            private_payload_section_id: None,
+            incremental_parent: None,
+            dirty_pages: vec![],
+            incremental_payload_section_id: None,
+            unmapped_extents: vec![],
+            protection_updates: vec![],
+            iocp_associations: vec![],
+            queued_iocp_packets: vec![],
+            wait_completion_packets: vec![],
+            pending_accept_ex: vec![],
+            pending_wsa_recv: vec![],
+            shared_sections: vec![],
+            shared_section_views: vec![],
+            console_state: None,
+            frozen_native_heaps: vec![],
+            frozen_heap_ranges: vec![],
+            crt_fds: vec![],
+            late_attach_warnings: vec![],
+            gpu_state: None,
+            tree_manifest: None,
+        };
+        let v4_meta_bytes = bincode::serialize(&v4_meta).unwrap();
+        let v4_toc = vec![TocEntry {
+            section_id: 1,
+            kind: SectionKind::Metadata,
+            file_offset: HEADER_SIZE as u64,
+            byte_len: v4_meta_bytes.len() as u64,
+            blake3: *blake3::hash(&v4_meta_bytes).as_bytes(),
+        }];
+        let v4_toc_bytes = bincode::serialize(&v4_toc).unwrap();
+        let v4_toc_off = HEADER_SIZE as u64 + v4_meta_bytes.len() as u64;
+        let v4_toc_digest = *blake3::hash(&v4_toc_bytes).as_bytes();
+        let v4_hdr = FileHeader {
+            magic: IMAGE_MAGIC,
+            version: LEGACY_IMAGE_VERSION_V4,
+            flags: 0,
+            toc_offset: v4_toc_off,
+            toc_len: v4_toc_bytes.len() as u64,
+            toc_blake3: v4_toc_digest,
+            image_id: FileHeader::compute_image_id(
+                LEGACY_IMAGE_VERSION_V4,
+                0,
+                v4_toc_off,
+                v4_toc_bytes.len() as u64,
+                &v4_toc_digest,
+            ),
+        };
+        let mut v4_file_bytes = Vec::new();
+        v4_file_bytes.extend_from_slice(&v4_hdr.to_bytes());
+        v4_file_bytes.extend_from_slice(&v4_meta_bytes);
+        v4_file_bytes.extend_from_slice(&v4_toc_bytes);
+        let v4_path = dir.join("legacy_v4.ntcr");
+        std::fs::write(&v4_path, &v4_file_bytes).unwrap();
+        let loaded_v4 = load_and_verify(&v4_path, true).unwrap();
+        assert_eq!(loaded_v4.header.version, LEGACY_IMAGE_VERSION_V4);
+        assert_eq!(loaded_v4.metadata.modules.len(), 1);
+        assert_eq!(loaded_v4.metadata.modules[0].basename_lower, "ntdll.dll");
+        assert_eq!(loaded_v4.metadata.modules[0].text_blake3, [0u8; 32]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

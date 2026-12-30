@@ -1165,23 +1165,19 @@ pub struct PeRelocInspection {
     pub delay_imports: Vec<DelayImportDescriptorInfo>,
 }
 
-fn normalize_and_hash_pe_text(
+fn normalize_and_hash_pe_code_sections(
     mod_base: u64,
     image: &[u8],
-    text_rva: u32,
-    text_vsize: u32,
+    code_sections: &[(u32, u32)],
     reloc_rva: u32,
     reloc_size: u32,
     export_fn_rvas: &[u32],
 ) -> [u8; 32] {
-    let t_start = text_rva as usize;
-    let t_end = t_start.saturating_add(text_vsize as usize).min(image.len());
-    if t_start >= t_end {
+    if code_sections.is_empty() {
         return [0u8; 32];
     }
-    let mut text_buf = image[t_start..t_end].to_vec();
-    let t_len = text_buf.len();
-
+    let mut relocs_64: Vec<usize> = Vec::new();
+    let mut relocs_32: Vec<usize> = Vec::new();
     if reloc_rva != 0 && reloc_size >= 8 {
         let mut cur = reloc_rva as usize;
         let end = cur.saturating_add(reloc_size as usize).min(image.len());
@@ -1208,35 +1204,69 @@ fn normalize_and_hash_pe_text(
                 let rtype = entry >> 12;
                 let roff = (entry & 0x0FFF) as u32;
                 let target_rva = page_rva.saturating_add(roff) as usize;
-                if rtype == 10 && target_rva >= t_start && target_rva + 8 <= t_start + t_len {
-                    let rel = target_rva - t_start;
-                    let raw = u64::from_le_bytes(text_buf[rel..rel + 8].try_into().unwrap());
-                    let norm = raw.wrapping_sub(mod_base);
-                    text_buf[rel..rel + 8].copy_from_slice(&norm.to_le_bytes());
-                } else if rtype == 3 && target_rva >= t_start && target_rva + 4 <= t_start + t_len
-                {
-                    let rel = target_rva - t_start;
-                    let raw = u32::from_le_bytes(text_buf[rel..rel + 4].try_into().unwrap());
-                    let norm = raw.wrapping_sub(mod_base as u32);
-                    text_buf[rel..rel + 4].copy_from_slice(&norm.to_le_bytes());
+                if rtype == 10 {
+                    relocs_64.push(target_rva);
+                } else if rtype == 3 {
+                    relocs_32.push(target_rva);
                 }
             }
             cur += block_sz;
         }
     }
 
-    for &erva in export_fn_rvas {
-        let e = erva as usize;
-        if e >= t_start && e < t_start + t_len {
-            let rel = e - t_start;
-            let wipe_end = (rel + 16).min(t_len);
-            for b in &mut text_buf[rel..wipe_end] {
-                *b = 0;
+    let mut hasher = blake3::Hasher::new();
+    let mut any_hashed = false;
+    for &(sec_rva, sec_vsize) in code_sections {
+        let t_start = sec_rva as usize;
+        let t_end = t_start.saturating_add(sec_vsize as usize).min(image.len());
+        if t_start >= t_end {
+            continue;
+        }
+        let mut text_buf = image[t_start..t_end].to_vec();
+        let t_len = text_buf.len();
+
+        for &target_rva in &relocs_64 {
+            if target_rva >= t_start && target_rva + 8 <= t_start + t_len {
+                let rel = target_rva - t_start;
+                let raw = u64::from_le_bytes(text_buf[rel..rel + 8].try_into().unwrap());
+                let norm = raw.wrapping_sub(mod_base);
+                text_buf[rel..rel + 8].copy_from_slice(&norm.to_le_bytes());
             }
         }
+        for &target_rva in &relocs_32 {
+            if target_rva >= t_start && target_rva + 4 <= t_start + t_len {
+                let rel = target_rva - t_start;
+                let raw = u32::from_le_bytes(text_buf[rel..rel + 4].try_into().unwrap());
+                let norm = raw.wrapping_sub(mod_base as u32);
+                text_buf[rel..rel + 4].copy_from_slice(&norm.to_le_bytes());
+            }
+        }
+
+        for &erva in export_fn_rvas {
+            let e = erva as usize;
+            let hotpatch_start = e.saturating_sub(5);
+            let wipe_va_s = hotpatch_start.max(t_start);
+            let wipe_va_e = e.saturating_add(16).min(t_start + t_len);
+            if wipe_va_e > wipe_va_s {
+                let rel_s = wipe_va_s - t_start;
+                let rel_e = wipe_va_e - t_start;
+                for b in &mut text_buf[rel_s..rel_e] {
+                    *b = 0;
+                }
+            }
+        }
+
+        hasher.update(&(sec_rva).to_le_bytes());
+        hasher.update(&(t_len as u32).to_le_bytes());
+        hasher.update(&text_buf);
+        any_hashed = true;
     }
 
-    *blake3::hash(&text_buf).as_bytes()
+    if !any_hashed {
+        [0u8; 32]
+    } else {
+        *hasher.finalize().as_bytes()
+    }
 }
 
 fn parse_pe_reloc_inspection_from_bytes(mod_base: u64, image: &[u8]) -> Option<PeRelocInspection> {
@@ -1301,17 +1331,23 @@ fn parse_pe_reloc_inspection_from_bytes(mod_base: u64, image: &[u8]) -> Option<P
     }
     let mut text_rva = 0u32;
     let mut text_vsize = 0u32;
+    let mut code_sections: Vec<(u32, u32)> = Vec::new();
     for si in 0..num_sec {
         let s = &image[sec_base + si * 40..sec_base + (si + 1) * 40];
         let chars = u32::from_le_bytes([s[36], s[37], s[38], s[39]]);
-        if s.starts_with(b".text\0") || (text_rva == 0 && (chars & 0x2000_0000) != 0) {
-            text_vsize = u32::from_le_bytes([s[8], s[9], s[10], s[11]]);
-            text_rva = u32::from_le_bytes([s[12], s[13], s[14], s[15]]);
-            if s.starts_with(b".text\0") {
-                break;
-            }
+        let vsize = u32::from_le_bytes([s[8], s[9], s[10], s[11]]);
+        let rva = u32::from_le_bytes([s[12], s[13], s[14], s[15]]);
+        let is_code = (chars & 0x2000_0000) != 0 || (chars & 0x0000_0020) != 0;
+        if is_code && rva != 0 && vsize != 0 {
+            code_sections.push((rva, vsize));
+        }
+        if s.starts_with(b".text\0") || (text_rva == 0 && is_code) {
+            text_vsize = vsize;
+            text_rva = rva;
         }
     }
+    code_sections.sort_unstable_by_key(|c| c.0);
+    code_sections.dedup();
 
     let mut export_fn_rvas = Vec::new();
     if exp_rva != 0 && exp_sz >= 40 && (exp_rva as usize) + 40 <= image.len() {
@@ -1411,12 +1447,11 @@ fn parse_pe_reloc_inspection_from_bytes(mod_base: u64, image: &[u8]) -> Option<P
         }
     }
 
-    let text_blake3 = if text_rva != 0 && text_vsize != 0 {
-        normalize_and_hash_pe_text(
+    let text_blake3 = if !code_sections.is_empty() {
+        normalize_and_hash_pe_code_sections(
             mod_base,
             image,
-            text_rva,
-            text_vsize,
+            &code_sections,
             reloc_rva,
             reloc_sz,
             &export_fn_rvas,

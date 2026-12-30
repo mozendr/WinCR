@@ -2376,6 +2376,7 @@ unsafe extern "system" fn hook_cu_device_primary_ctx_release(dev: c_int) -> i32 
         return orig(dev);
     }
     let _op = GpuInflightGuard::enter_quiesce_aware();
+    wait_for_sealed_export_pin_clear();
     let _g = ReentrancyGuard::force_enter();
     let rc = orig(dev);
     if rc == CUDA_SUCCESS {
@@ -2405,6 +2406,7 @@ unsafe extern "system" fn hook_cu_device_primary_ctx_reset(dev: c_int) -> i32 {
         return orig(dev);
     }
     let _op = GpuInflightGuard::enter_quiesce_aware();
+    wait_for_sealed_export_pin_clear();
     let _g = ReentrancyGuard::force_enter();
     let rc = orig(dev);
     if rc == CUDA_SUCCESS {
@@ -2512,6 +2514,7 @@ unsafe extern "system" fn hook_cu_ctx_destroy_v2(ctx: *mut c_void) -> i32 {
         return orig(ctx);
     }
     let _op = GpuInflightGuard::enter_quiesce_aware();
+    wait_for_sealed_export_pin_clear();
     let _g = ReentrancyGuard::force_enter();
     let raw_val = ctx as u64;
     let mut real_to_destroy = ctx;
@@ -3040,6 +3043,7 @@ unsafe extern "system" fn hook_cu_mem_free_v2(dptr: u64) -> i32 {
         return CUDA_SUCCESS;
     }
     let _op = GpuInflightGuard::enter_quiesce_aware();
+    wait_for_sealed_export_pin_clear();
     let _g = ReentrancyGuard::force_enter();
     let Ok(mut led) = CUDA_LEDGER.lock() else {
         return orig(dptr);
@@ -5071,15 +5075,74 @@ pub fn current_gpu_snapshot_fields() -> (
     )
 }
 
-pub fn resume_after_checkpoint() {
-    let _g = ReentrancyGuard::force_enter();
-    GPU_QUIESCED.store(false, Ordering::SeqCst);
+static SEALED_EXPORT_PIN_COUNT: AtomicU32 = AtomicU32::new(0);
+
+struct SealedExportPinGuard;
+
+impl SealedExportPinGuard {
+    fn enter() -> Self {
+        SEALED_EXPORT_PIN_COUNT.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for SealedExportPinGuard {
+    fn drop(&mut self) {
+        SEALED_EXPORT_PIN_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[inline]
+unsafe fn wait_for_sealed_export_pin_clear() {
+    while SEALED_EXPORT_PIN_COUNT.load(Ordering::Acquire) > 0 {
+        Sleep(1);
+    }
+}
+
+pub fn release_exported_sealed_gpu_shm() {
     let prev_sealed = SEALED_EXPORT_SHM_HANDLE.swap(0, Ordering::AcqRel);
     if prev_sealed != 0 {
         unsafe {
             let _ = CloseHandle(HANDLE(prev_sealed as *mut c_void));
         }
     }
+}
+
+pub unsafe fn read_parent_gpu_hints_from_shm(
+    shm_name: &str,
+    shm_len: usize,
+) -> Result<Vec<ParentGpuExtentHint>, String> {
+    use windows::Win32::System::Memory::{
+        MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
+    };
+    if shm_len == 0 {
+        return Ok(Vec::new());
+    }
+    let wide: Vec<u16> = std::ffi::OsStr::new(shm_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let h_map = OpenFileMappingW(FILE_MAP_READ.0, false, windows::core::PCWSTR(wide.as_ptr()))
+        .map_err(|e| format!("OpenFileMappingW({shm_name}) failed: {e}"))?;
+    if h_map.is_invalid() || h_map.0.is_null() {
+        return Err(format!("OpenFileMappingW({shm_name}) returned invalid handle"));
+    }
+    let view = MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, shm_len.max(4096));
+    if view.Value.is_null() {
+        let _ = CloseHandle(h_map);
+        return Err(format!("MapViewOfFile({shm_name}) returned null"));
+    }
+    let slice = std::slice::from_raw_parts(view.Value as *const u8, shm_len).to_vec();
+    let _ = UnmapViewOfFile(view);
+    let _ = CloseHandle(h_map);
+    bincode::deserialize(&slice)
+        .map_err(|e| format!("deserializing parent GPU hints SHM failed: {e}"))
+}
+
+pub fn resume_after_checkpoint() {
+    let _g = ReentrancyGuard::force_enter();
+    GPU_QUIESCED.store(false, Ordering::SeqCst);
+    release_exported_sealed_gpu_shm();
     if let Ok(mut led) = CUDA_LEDGER.lock() {
         if let Some(old_file) = led.staged_file.take() {
             let _ = std::fs::remove_file(old_file);
@@ -5166,6 +5229,7 @@ pub unsafe fn export_sealed_gpu_weights_to_shm(
 ) -> Result<(bool, Option<String>, usize, usize), String> {
     let _g = ReentrancyGuard::force_enter();
     let _vm_tag = CudaDriverCallGuard::enter();
+    let _pin = SealedExportPinGuard::enter();
     if !CUDA_HOOKS_INSTALLED.load(Ordering::Acquire) {
         if GetModuleHandleW(w!("nvcuda.dll")).is_ok() {
             return Err(

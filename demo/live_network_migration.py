@@ -87,7 +87,8 @@ def build_worker_script(listen_port):
         "                if not op:",
         "                    continue",
         "                seq += 1",
-        "                salt = arena[(seq * 4096) % len(arena)]",
+        "                salt = (seq * 97) & 0xFF",
+        "                _ = arena[(seq * 4096) % len(arena)]",
         "                chain = hashlib.sha256(f'{chain}:{seq}:{op}:{salt}'.encode('utf-8')).hexdigest()[:12]",
         "                cur_pid = int(k32.GetCurrentProcessId())",
         "                cwd_name = pathlib.Path.cwd().name",
@@ -318,6 +319,18 @@ def run_live_network_migration(verbose=True):
                 raise RuntimeError(f"Expected 24 continuous frames, got {len(stream_frames)}")
             if stream_frames[0]["pid"] != src_pid or stream_frames[-1]["pid"] != dest_pid:
                 raise RuntimeError("Live TCP stream did not transition from source PID to destination PID")
+
+            exp_chain = "7a31c90e"
+            for idx, item in enumerate(stream_frames, 1):
+                exp_op = f"STREAM_BATCH_{idx:02d}"
+                exp_salt = (idx * 97) & 0xFF
+                exp_chain = hashlib.sha256(
+                    f"{exp_chain}:{idx}:{exp_op}:{exp_salt}".encode("utf-8")
+                ).hexdigest()[:12]
+                if item["seq"] != idx or item["chain"] != exp_chain:
+                    raise RuntimeError(
+                        f"Rolling SHA-256 chain mismatch at seq={idx}: got {item['chain']}, expected {exp_chain}"
+                    )
 
             if verbose:
                 for item in stream_frames:

@@ -3754,15 +3754,34 @@ fn core_live_migration_diskless_precopy_cross_boot_reloc_and_abort_rollback() {
     let script_code = [
         "import ctypes, hashlib, json, pathlib, sqlite3, threading, time",
         "k32 = ctypes.windll.kernel32",
+        "k32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]",
+        "k32.GetModuleHandleW.restype = ctypes.c_void_p",
+        "k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32]",
+        "k32.VirtualAlloc.restype = ctypes.c_void_p",
+        "k32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32]",
+        "k32.VirtualFree.restype = ctypes.c_int",
+        "k32.VirtualProtect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]",
+        "k32.VirtualProtect.restype = ctypes.c_int",
+        "class MBI(ctypes.Structure):",
+        "    _fields_ = [('BaseAddress', ctypes.c_void_p), ('AllocationBase', ctypes.c_void_p), ('AllocationProtect', ctypes.c_uint32), ('PartitionId', ctypes.c_uint16), ('RegionSize', ctypes.c_size_t), ('State', ctypes.c_uint32), ('Protect', ctypes.c_uint32), ('Type', ctypes.c_uint32)]",
+        "k32.VirtualQuery.argtypes = [ctypes.c_void_p, ctypes.POINTER(MBI), ctypes.c_size_t]",
+        "k32.VirtualQuery.restype = ctypes.c_size_t",
         "ntdll_base = int(k32.GetModuleHandleW('ntdll.dll'))",
         "decoy_int = ntdll_base + 0x13579",
         "init_pid = int(k32.GetCurrentProcessId())",
+        "ext_freed = int(k32.VirtualAlloc(None, 0x40000, 0x3000, 0x04))",
+        "ext_partial = int(k32.VirtualAlloc(None, 0x40000, 0x3000, 0x04))",
+        "ext_jit = int(k32.VirtualAlloc(None, 0x10000, 0x3000, 0x04))",
+        "ctypes.memset(ext_freed, 0xAA, 0x40000)",
+        "ctypes.memset(ext_partial, 0xCC, 0x40000)",
+        "jit_stub = (ctypes.c_ubyte * 6)(0xB8, 0x5A, 0x5A, 0x00, 0x00, 0xC3)",
+        "ctypes.memmove(ext_jit, jit_stub, 6)",
         "arena = bytearray(16 * 1024 * 1024)",
         "for off in range(0, len(arena), 4096):",
         "    arena[off] = (off // 4096) & 0xFF",
         "f = open('dataset.bin', 'rb')",
         "head = f.read(8192)",
-        "state = {'ticks': 0, 'stop': False, 'worker_pid': 0, 'decoy': decoy_int}",
+        "state = {'ticks': 0, 'stop': False, 'worker_pid': 0, 'decoy': decoy_int, 'topo_mutated': False}",
         "def dirty_mutator():",
         "    local_decoy = decoy_int",
         "    while not state['stop']:",
@@ -3782,11 +3801,26 @@ fn core_live_migration_diskless_precopy_cross_boot_reloc_and_abort_rollback() {
         "while not pathlib.Path('mig.finish').exists():",
         "    if pathlib.Path('probe_alive.req').exists():",
         "        pathlib.Path('probe_alive.req').unlink()",
+        "        if not state['topo_mutated']:",
+        "            k32.VirtualFree(ctypes.c_void_p(ext_freed), 0, 0x8000)",
+        "            k32.VirtualFree(ctypes.c_void_p(ext_partial + 0x20000), 0x20000, 0x4000)",
+        "            old_p = ctypes.c_uint32(0)",
+        "            k32.VirtualProtect(ctypes.c_void_p(ext_jit), 0x1000, 0x20, ctypes.byref(old_p))",
+        "            state['topo_mutated'] = True",
         "        pathlib.Path('probe_alive.tmp').write_text(f\"{int(k32.GetCurrentProcessId())}:{state['ticks']}\")",
         "        pathlib.Path('probe_alive.tmp').replace('probe_alive.ack')",
         "    time.sleep(0.015)",
         "state['stop'] = True",
         "th.join(timeout=5.0)",
+        "mbi_free = MBI()",
+        "k32.VirtualQuery(ctypes.c_void_p(ext_freed), ctypes.byref(mbi_free), ctypes.sizeof(MBI))",
+        "mbi_low = MBI()",
+        "k32.VirtualQuery(ctypes.c_void_p(ext_partial), ctypes.byref(mbi_low), ctypes.sizeof(MBI))",
+        "mbi_high = MBI()",
+        "k32.VirtualQuery(ctypes.c_void_p(ext_partial + 0x20000), ctypes.byref(mbi_high), ctypes.sizeof(MBI))",
+        "low_byte = ctypes.c_ubyte.from_address(ext_partial).value",
+        "jit_fn = ctypes.CFUNCTYPE(ctypes.c_uint32)(ext_jit)",
+        "jit_ret = int(jit_fn())",
         "tail = f.read()",
         "f.close()",
         "joined = head + tail",
@@ -3794,8 +3828,13 @@ fn core_live_migration_diskless_precopy_cross_boot_reloc_and_abort_rollback() {
         "    'init_pid': init_pid,",
         "    'final_pid': int(k32.GetCurrentProcessId()),",
         "    'worker_pid': state['worker_pid'],",
+        "    'ntdll_base': ntdll_base,",
         "    'worker_decoy_ok': state.get('worker_decoy_ok', False),",
         "    'main_decoy_ok': (state['decoy'] == ntdll_base + 0x13579),",
+        "    'freed_state': int(mbi_free.State),",
+        "    'partial_low_ok': (int(mbi_low.State) == 0x1000 and low_byte == 0xCC),",
+        "    'partial_high_decommitted': (int(mbi_high.State) == 0x2000),",
+        "    'jit_ret': jit_ret,",
         "    'ticks': state['ticks'],",
         "    'file_len': len(joined),",
         "    'file_sha256': hashlib.sha256(joined).hexdigest(),",
@@ -3873,8 +3912,8 @@ fn core_live_migration_diskless_precopy_cross_boot_reloc_and_abort_rollback() {
 
     let mut send_opts = MigrateSendOptions::basic(launch_rec.pid, recv_addr.to_string());
     send_opts.auth_token = Some("mig-secret-01".into());
-    send_opts.max_rounds = 3;
-    send_opts.interval_ms = 30;
+    send_opts.max_rounds = 0;
+    send_opts.interval_ms = 0;
     send_opts.cutover_dirty_pages = 4;
     send_opts.simulate_substrate_shift_delta = Some(0x0000_0001_2000_0000);
     let send_rec = migrate_process_live(&send_opts).unwrap();
@@ -3885,7 +3924,7 @@ fn core_live_migration_diskless_precopy_cross_boot_reloc_and_abort_rollback() {
     let dest_pid = send_rec.dest_pid.unwrap();
     assert_eq!(dest_pid, recv_rec.restored_pid);
     assert_ne!(dest_pid, launch_rec.pid);
-    assert!(send_rec.precopy_rounds >= 1);
+    assert_eq!(send_rec.precopy_rounds, 0);
     assert!(send_rec.round0_cow_bytes >= 16 * 1024 * 1024);
     assert!(
         send_rec.relocation_summary.substrate_modules_shifted > 0,
@@ -3937,8 +3976,16 @@ fn core_live_migration_diskless_precopy_cross_boot_reloc_and_abort_rollback() {
     assert_eq!(done_val["init_pid"].as_u64(), Some(launch_rec.pid as u64));
     assert_eq!(done_val["final_pid"].as_u64(), Some(dest_pid as u64));
     assert_eq!(done_val["worker_pid"].as_u64(), Some(dest_pid as u64));
+    assert!(
+        done_val["ntdll_base"].as_u64().unwrap_or(0) > 0x0000_0001_0000_0000,
+        "ntdll_base must be full 64-bit pointer"
+    );
     assert_eq!(done_val["worker_decoy_ok"].as_bool(), Some(true));
     assert_eq!(done_val["main_decoy_ok"].as_bool(), Some(true));
+    assert_eq!(done_val["freed_state"].as_u64(), Some(0x10000));
+    assert_eq!(done_val["partial_low_ok"].as_bool(), Some(true));
+    assert_eq!(done_val["partial_high_decommitted"].as_bool(), Some(true));
+    assert_eq!(done_val["jit_ret"].as_u64(), Some(0x5A5A));
     assert_eq!(done_val["file_len"].as_u64(), Some(payload.len() as u64));
 }
 
@@ -3957,8 +4004,10 @@ fn core_live_migration_continuous_tcp_session_over_network_proxy_ctl() {
     let tmp = TempDir::new().unwrap();
     let host_a_ws = tmp.path().join("tcp_mig_host_a");
     let host_b_ws = tmp.path().join("tcp_mig_host_b");
+    let host_c_ws = tmp.path().join("tcp_mig_host_c");
     fs::create_dir_all(&host_a_ws).unwrap();
     fs::create_dir_all(&host_b_ws).unwrap();
+    fs::create_dir_all(&host_c_ws).unwrap();
 
     let probe_ls = TcpListener::bind("127.0.0.1:0").unwrap();
     let srv_port = probe_ls.local_addr().unwrap().port();
@@ -3989,7 +4038,7 @@ fn core_live_migration_continuous_tcp_session_over_network_proxy_ctl() {
             "                if not msg:",
             "                    continue",
             "                acc.update(msg.encode('utf-8'))",
-            "                reply = json.dumps({'cid': cid, 'echo': msg, 'pid': int(k32.GetCurrentProcessId()), 'digest': acc.hexdigest()}) + '\\n'",
+            "                reply = json.dumps({'cid': cid, 'echo': msg, 'pid': int(k32.GetCurrentProcessId()), 'digest': hashlib.sha256(acc.digest()).hexdigest()[:16]}) + '\\n'",
             "                conn.sendall(reply.encode('utf-8'))",
             "    finally:",
             "        conn.close()",
@@ -4005,6 +4054,7 @@ fn core_live_migration_continuous_tcp_session_over_network_proxy_ctl() {
     );
     fs::write(host_a_ws.join("tcp_srv.py"), &srv_code).unwrap();
     fs::write(host_b_ws.join("tcp_srv.py"), &srv_code).unwrap();
+    fs::write(host_c_ws.join("tcp_srv.py"), &srv_code).unwrap();
 
     let (launch_rec, h_src) = launch_instrumented(
         py_exe,
@@ -4046,13 +4096,15 @@ fn core_live_migration_continuous_tcp_session_over_network_proxy_ctl() {
     let client_thread = std::thread::spawn(move || -> Vec<(usize, u32, String)> {
         let mut writer = client.try_clone().unwrap();
         let mut reader = BufReader::new(client);
-        let mut log = Vec::with_capacity(28);
-        for seq in 1..=28usize {
+        let mut log = Vec::with_capacity(36);
+        for seq in 1..=36usize {
             let msg = format!("FRAME_{seq:04}");
             writer.write_all(format!("{msg}\n").as_bytes()).unwrap();
             writer.flush().unwrap();
             let mut line = String::new();
-            let n = reader.read_line(&mut line).unwrap();
+            let n = reader
+                .read_line(&mut line)
+                .unwrap_or_else(|e| panic!("read_line failed at seq={seq} log={log:?}: {e}"));
             assert!(n > 0, "unexpected EOF on live client stream at seq={seq}");
             let v: Value = serde_json::from_str(line.trim()).unwrap();
             assert_eq!(v["echo"].as_str(), Some(msg.as_str()));
@@ -4062,13 +4114,13 @@ fn core_live_migration_continuous_tcp_session_over_network_proxy_ctl() {
                 v["pid"].as_u64().unwrap() as u32,
                 v["digest"].as_str().unwrap().to_string(),
             ));
-            std::thread::sleep(Duration::from_millis(18));
+            std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(writer.local_addr().unwrap(), client_local);
         log
     });
 
-    std::thread::sleep(Duration::from_millis(90));
+    std::thread::sleep(Duration::from_millis(80));
 
     let mut recv_opts = MigrateRecvOptions::basic("127.0.0.1:0".into(), dll.clone());
     recv_opts.auth_token = Some("tcp-mig-auth".into());
@@ -4081,27 +4133,58 @@ fn core_live_migration_continuous_tcp_session_over_network_proxy_ctl() {
     send_opts.auth_token = Some("tcp-mig-auth".into());
     send_opts.max_rounds = 2;
     send_opts.interval_ms = 20;
-    send_opts.tcp_proxy_ctl = Some(proxy_ctl_tcp);
+    send_opts.tcp_proxy_ctl = Some(proxy_ctl_tcp.clone());
     send_opts.tcp_proxy_token = Some("proxy-net-tok-99".into());
 
     let send_rec = migrate_process_live(&send_opts).unwrap();
     let recv_rec = recv_join.join().unwrap().unwrap();
     assert!(send_rec.committed && recv_rec.committed);
-    let dest_pid = send_rec.dest_pid.unwrap();
-    assert_ne!(dest_pid, launch_rec.pid);
+    let dest_pid_b = send_rec.dest_pid.unwrap();
+    assert_ne!(dest_pid_b, launch_rec.pid);
     assert_eq!(send_rec.proxy_sessions_handed_off, 1);
-    let new_lport = send_rec.dest_new_listen_port.unwrap();
-    assert_ne!(new_lport, srv_port);
-    assert_eq!(proxy.current_target_addr().port(), new_lport);
+    let new_lport_b = send_rec.dest_new_listen_port.unwrap();
+    assert_ne!(new_lport_b, srv_port);
+    assert_eq!(proxy.current_target_addr().port(), new_lport_b);
+
+    std::thread::sleep(Duration::from_millis(80));
+
+    let mut recv_opts_c = MigrateRecvOptions::basic("127.0.0.1:0".into(), dll.clone());
+    recv_opts_c.auth_token = Some("tcp-mig-auth".into());
+    recv_opts_c.workspace_root = Some(host_c_ws.clone());
+    recv_opts_c.rebind_listen = Some(format!("127.0.0.1:{srv_port}"));
+    recv_opts_c.strict_fidelity = true;
+    let (recv_addr_c, recv_join_c) = start_migrate_receiver_once(recv_opts_c).unwrap();
+
+    let mut send_opts_c = MigrateSendOptions::basic(dest_pid_b, recv_addr_c.to_string());
+    send_opts_c.auth_token = Some("tcp-mig-auth".into());
+    send_opts_c.max_rounds = 2;
+    send_opts_c.interval_ms = 20;
+    send_opts_c.tcp_proxy_ctl = Some(proxy_ctl_tcp);
+    send_opts_c.tcp_proxy_token = Some("proxy-net-tok-99".into());
+
+    let send_rec_c = migrate_process_live(&send_opts_c).unwrap();
+    let recv_rec_c = recv_join_c.join().unwrap().unwrap();
+    assert!(send_rec_c.committed && recv_rec_c.committed);
+    let dest_pid = send_rec_c.dest_pid.unwrap();
+    assert_ne!(dest_pid, dest_pid_b);
+    assert_ne!(dest_pid, launch_rec.pid);
+    assert_eq!(send_rec_c.proxy_sessions_handed_off, 1);
+    assert_eq!(send_rec_c.dest_new_listen_port, Some(srv_port));
+    assert_eq!(proxy.current_target_addr().port(), srv_port);
 
     let stream_log = client_thread.join().unwrap();
-    assert_eq!(stream_log.len(), 28);
+    assert_eq!(stream_log.len(), 36);
     assert_eq!(stream_log.first().unwrap().1, launch_rec.pid);
+    assert!(stream_log.iter().any(|&(_, p, _)| p == dest_pid_b));
     assert_eq!(stream_log.last().unwrap().1, dest_pid);
-    for (idx, &(seq, pid, _)) in stream_log.iter().enumerate() {
-        assert_eq!(seq, idx + 1);
-        assert!(pid == launch_rec.pid || pid == dest_pid);
+    let mut distinct_digests = std::collections::HashSet::new();
+    for (idx, (seq, pid, dig)) in stream_log.iter().enumerate() {
+        assert_eq!(*seq, idx + 1);
+        assert!(*pid == launch_rec.pid || *pid == dest_pid_b || *pid == dest_pid);
+        assert_eq!(dig.len(), 16);
+        distinct_digests.insert(dig.clone());
     }
+    assert_eq!(distinct_digests.len(), 36);
 
     let mut fresh_client =
         TcpStream::connect_timeout(&proxy_listen, Duration::from_secs(5)).unwrap();

@@ -145,10 +145,14 @@ static KNOWN_HEAPS_COUNT: AtomicU32 = AtomicU32::new(0);
 static KNOWN_HEAPS_LOCAL: [AtomicU64; MAX_KNOWN_PROCESS_HEAPS] =
     [const { AtomicU64::new(0) }; MAX_KNOWN_PROCESS_HEAPS];
 static CANONICAL_PROCESS_COOKIE: AtomicU32 = AtomicU32::new(0);
+const MAX_REBASED_MODULES: usize = 512;
 static REBASED_MOD_COUNT: AtomicU32 = AtomicU32::new(0);
-static REBASED_OLD_STARTS: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
-static REBASED_OLD_ENDS: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
-static REBASED_DELTAS: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
+static REBASED_OLD_STARTS: [AtomicU64; MAX_REBASED_MODULES] =
+    [const { AtomicU64::new(0) }; MAX_REBASED_MODULES];
+static REBASED_OLD_ENDS: [AtomicU64; MAX_REBASED_MODULES] =
+    [const { AtomicU64::new(0) }; MAX_REBASED_MODULES];
+static REBASED_DELTAS: [AtomicU64; MAX_REBASED_MODULES] =
+    [const { AtomicU64::new(0) }; MAX_REBASED_MODULES];
 
 pub static ORIG_RTL_ALLOCATE_HEAP: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 pub static ORIG_RTL_FREE_HEAP: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
@@ -224,7 +228,7 @@ pub struct ReentrancyGuard {
 }
 
 #[inline]
-unsafe fn current_tid_fast() -> u32 {
+pub(crate) unsafe fn current_tid_fast() -> u32 {
     let tid: u32;
     std::arch::asm!("mov {:e}, gs:[0x48]", out(reg) tid, options(nostack, preserves_flags));
     tid
@@ -1812,7 +1816,7 @@ pub unsafe extern "system" fn rust_rtl_decode_pointer_impl(
     if IS_RESTORED_PROCESS.load(Ordering::Acquire) && c0 != 0 && caller_has_restored_data(caller_rip)
     {
         let mut decoded = (ptr as u64).rotate_left(c0 & 0x3F) ^ (c0 as u64);
-        let rn = (REBASED_MOD_COUNT.load(Ordering::Acquire) as usize).min(128);
+        let rn = (REBASED_MOD_COUNT.load(Ordering::Acquire) as usize).min(MAX_REBASED_MODULES);
         for i in 0..rn {
             let s = REBASED_OLD_STARTS[i].load(Ordering::Relaxed);
             let e = REBASED_OLD_ENDS[i].load(Ordering::Relaxed);
@@ -1971,7 +1975,7 @@ pub fn register_restored_stack_ranges(ranges: &[(u64, u64)]) {
 pub fn register_rebased_modules(rebased: &[(u64, u64, i64)]) {
     let mut n = 0usize;
     for &(old_s, old_e, delta) in rebased {
-        if old_s != 0 && old_e > old_s && delta != 0 && n < 128 {
+        if old_s != 0 && old_e > old_s && delta != 0 && n < MAX_REBASED_MODULES {
             REBASED_OLD_STARTS[n].store(old_s, Ordering::Relaxed);
             REBASED_OLD_ENDS[n].store(old_e, Ordering::Relaxed);
             REBASED_DELTAS[n].store(delta as u64, Ordering::Relaxed);

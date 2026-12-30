@@ -2,7 +2,10 @@ use crate::arena::{
     futex_clear_waiter, futex_collect_waiters, futex_register_waiter, futex_update_waiter,
     is_in_reentrancy, real_current_pid_fast, ReentrancyGuard,
 };
-use crate::ledger::{check_quiesce_barrier, is_ledger_active, KernelWaitCounter};
+use crate::ledger::{
+    check_quiesce_barrier, is_ledger_active, is_quiesce_requested, KernelWaitCounter,
+    SelectPollGuard,
+};
 use ntcr_format::in_runtime_private;
 use ntcr_ipc::{
     decode_frame, encode_frame, normalize_escrow_pipe_name, EscrowControlReq, EscrowControlResp,
@@ -389,6 +392,7 @@ unsafe fn call_eff_ws_select(
     if eff.is_null() {
         return 1;
     }
+    let _spg = SelectPollGuard::enter();
     let sel: WsSelectFn = std::mem::transmute(eff);
     sel(nfds, readfds, writefds, exceptfds, timeout)
 }
@@ -1465,9 +1469,8 @@ pub unsafe extern "system" fn hook_nt_read_file(
 
     if is_sync_byte_pipe {
         if !crate::ledger::ORIG_NT_DELAY_EXEC.load(Ordering::Acquire).is_null() {
-            check_quiesce_barrier();
-            let _wait_cnt = KernelWaitCounter::enter();
             loop {
+                check_quiesce_barrier();
                 let ready = {
                     let _g = ReentrancyGuard::force_enter();
                     let mut avail = 0u32;
@@ -1478,10 +1481,19 @@ pub unsafe extern "system" fn hook_nt_read_file(
                     }
                 };
                 if ready {
+                    if is_quiesce_requested() {
+                        check_quiesce_barrier();
+                        continue;
+                    }
                     break;
                 }
-                let mut rel_5ms: i64 = -50_000;
-                let _ = crate::ledger::call_orig_nt_delay_exec(0, &mut rel_5ms);
+                {
+                    let _wait_cnt = KernelWaitCounter::enter();
+                    if !is_quiesce_requested() {
+                        let mut rel_3ms: i64 = -30_000;
+                        let _ = crate::ledger::call_orig_nt_delay_exec(0, &mut rel_3ms);
+                    }
+                }
                 check_quiesce_barrier();
             }
         }
@@ -1951,6 +1963,33 @@ pub unsafe extern "system" fn hook_ws_ioctlsocket(s: usize, cmd: i32, argp: *mut
     rc
 }
 
+unsafe fn snapshot_fd_set(set_ptr: *const WinFdSet) -> Option<Vec<usize>> {
+    if set_ptr.is_null() {
+        return Some(Vec::new());
+    }
+    let cnt = (*set_ptr).fd_count as usize;
+    if cnt > 65536 {
+        return None;
+    }
+    let arr_ptr = std::ptr::addr_of!((*set_ptr).fd_array).cast::<usize>();
+    let mut out = Vec::with_capacity(cnt);
+    for i in 0..cnt {
+        out.push(*arr_ptr.add(i));
+    }
+    Some(out)
+}
+
+unsafe fn restore_fd_set(set_ptr: *mut WinFdSet, saved: &[usize]) {
+    if set_ptr.is_null() {
+        return;
+    }
+    (*set_ptr).fd_count = saved.len() as u32;
+    let arr_ptr = std::ptr::addr_of_mut!((*set_ptr).fd_array).cast::<usize>();
+    for (i, &fd) in saved.iter().enumerate() {
+        *arr_ptr.add(i) = fd;
+    }
+}
+
 pub unsafe extern "system" fn hook_ws_select(
     nfds: i32,
     readfds: *mut WinFdSet,
@@ -1965,64 +2004,149 @@ pub unsafe extern "system" fn hook_ws_select(
         FN_WS_SELECT.load(Ordering::Acquire)
     };
     let orig: WsSelectFn = std::mem::transmute(eff_ptr);
-    if !HAS_PREFETCH_BYTES.load(Ordering::Acquire)
-        || readfds.is_null()
-        || !is_ledger_active()
-        || is_in_reentrancy()
-    {
+    if !is_ledger_active() || is_in_reentrancy() {
         return orig(nfds, readfds, writefds, exceptfds, timeout);
     }
-    let in_count = (*readfds).fd_count as usize;
-    if in_count == 0 || in_count > 65536 {
+    let (Some(saved_r), Some(saved_w), Some(saved_e)) = (
+        snapshot_fd_set(readfds),
+        snapshot_fd_set(writefds),
+        snapshot_fd_set(exceptfds),
+    ) else {
         return orig(nfds, readfds, writefds, exceptfds, timeout);
-    }
-    let arr_ptr = std::ptr::addr_of_mut!((*readfds).fd_array).cast::<usize>();
-    let mut ready_prefetched: Vec<usize> = Vec::new();
-    for i in 0..in_count {
-        let fd = *arr_ptr.add(i);
-        if prefetch_available_bytes(fd as u64) > 0 && !ready_prefetched.contains(&fd) {
-            ready_prefetched.push(fd);
-        }
-    }
-    if ready_prefetched.is_empty() {
-        return orig(nfds, readfds, writefds, exceptfds, timeout);
-    }
-    let zero_tv = WinTimeval {
-        tv_sec: 0,
-        tv_usec: 0,
     };
-    let rc = orig(nfds, readfds, writefds, exceptfds, &zero_tv);
-    if rc < 0 {
-        for (idx, &fd) in ready_prefetched.iter().enumerate() {
-            *arr_ptr.add(idx) = fd;
-        }
-        (*readfds).fd_count = ready_prefetched.len() as u32;
-        if !writefds.is_null() {
-            (*writefds).fd_count = 0;
-        }
-        if !exceptfds.is_null() {
-            (*exceptfds).fd_count = 0;
-        }
-        return ready_prefetched.len() as i32;
+    if saved_r.is_empty() && saved_w.is_empty() && saved_e.is_empty() {
+        return orig(nfds, readfds, writefds, exceptfds, timeout);
     }
-    let mut cur_r = ((*readfds).fd_count as usize).min(in_count);
-    let mut added = 0usize;
-    for fd in ready_prefetched {
-        let mut present = false;
-        for j in 0..cur_r {
-            if *arr_ptr.add(j) == fd {
-                present = true;
-                break;
+    let deadline = if timeout.is_null() {
+        None
+    } else {
+        let sec = (*timeout).tv_sec;
+        let usec = (*timeout).tv_usec;
+        if sec < 0 || usec < 0 {
+            return orig(nfds, readfds, writefds, exceptfds, timeout);
+        }
+        let total_us = (sec as u128)
+            .saturating_mul(1_000_000)
+            .saturating_add(usec as u128);
+        Some(Instant::now() + Duration::from_micros(total_us.min(u64::MAX as u128) as u64))
+    };
+
+    let mut pid_before = real_current_pid_fast();
+    loop {
+        check_quiesce_barrier();
+        restore_fd_set(readfds, &saved_r);
+        restore_fd_set(writefds, &saved_w);
+        restore_fd_set(exceptfds, &saved_e);
+
+        if HAS_PREFETCH_BYTES.load(Ordering::Acquire) && !readfds.is_null() && !saved_r.is_empty() {
+            let mut ready_prefetched: Vec<usize> = Vec::new();
+            for &fd in &saved_r {
+                if prefetch_available_bytes(fd as u64) > 0 && !ready_prefetched.contains(&fd) {
+                    ready_prefetched.push(fd);
+                }
+            }
+            if !ready_prefetched.is_empty() {
+                let zero_tv = WinTimeval {
+                    tv_sec: 0,
+                    tv_usec: 0,
+                };
+                let rc = {
+                    let _spg = SelectPollGuard::enter();
+                    orig(nfds, readfds, writefds, exceptfds, &zero_tv)
+                };
+                let arr_ptr = std::ptr::addr_of_mut!((*readfds).fd_array).cast::<usize>();
+                if rc < 0 {
+                    for (idx, &fd) in ready_prefetched.iter().enumerate() {
+                        *arr_ptr.add(idx) = fd;
+                    }
+                    (*readfds).fd_count = ready_prefetched.len() as u32;
+                    if !writefds.is_null() {
+                        (*writefds).fd_count = 0;
+                    }
+                    if !exceptfds.is_null() {
+                        (*exceptfds).fd_count = 0;
+                    }
+                    check_quiesce_barrier();
+                    return ready_prefetched.len() as i32;
+                }
+                let in_count = saved_r.len();
+                let mut cur_r = ((*readfds).fd_count as usize).min(in_count);
+                let mut added = 0usize;
+                for fd in ready_prefetched {
+                    let mut present = false;
+                    for j in 0..cur_r {
+                        if *arr_ptr.add(j) == fd {
+                            present = true;
+                            break;
+                        }
+                    }
+                    if !present && cur_r < in_count {
+                        *arr_ptr.add(cur_r) = fd;
+                        cur_r += 1;
+                        added += 1;
+                    }
+                }
+                (*readfds).fd_count = cur_r as u32;
+                check_quiesce_barrier();
+                return (rc as usize + added) as i32;
             }
         }
-        if !present && cur_r < in_count {
-            *arr_ptr.add(cur_r) = fd;
-            cur_r += 1;
-            added += 1;
+
+        let (slice_tv, is_final) = match deadline {
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    (
+                        WinTimeval {
+                            tv_sec: 0,
+                            tv_usec: 0,
+                        },
+                        true,
+                    )
+                } else {
+                    let rem_us = (dl - now).as_micros();
+                    if rem_us <= 3_000 {
+                        (
+                            WinTimeval {
+                                tv_sec: 0,
+                                tv_usec: rem_us as i32,
+                            },
+                            true,
+                        )
+                    } else {
+                        (
+                            WinTimeval {
+                                tv_sec: 0,
+                                tv_usec: 3_000,
+                            },
+                            false,
+                        )
+                    }
+                }
+            }
+            None => (
+                WinTimeval {
+                    tv_sec: 0,
+                    tv_usec: 3_000,
+                },
+                false,
+            ),
+        };
+
+        let rc = {
+            let _spg = SelectPollGuard::enter();
+            orig(nfds, readfds, writefds, exceptfds, &slice_tv)
+        };
+        check_quiesce_barrier();
+        let pid_now = real_current_pid_fast();
+        if pid_now != pid_before {
+            pid_before = pid_now;
+            continue;
+        }
+        if rc != 0 || is_final {
+            return rc;
         }
     }
-    (*readfds).fd_count = cur_r as u32;
-    (rc as usize + added) as i32
 }
 
 pub unsafe extern "system" fn hook_wsa_poll(
@@ -2031,50 +2155,92 @@ pub unsafe extern "system" fn hook_wsa_poll(
     timeout: i32,
 ) -> i32 {
     let orig: WsaPollFn = std::mem::transmute(ORIG_WSA_POLL.load(Ordering::Acquire));
-    if !HAS_PREFETCH_BYTES.load(Ordering::Acquire)
-        || fdarray.is_null()
-        || fds == 0
-        || fds > 65536
-        || !is_ledger_active()
-        || is_in_reentrancy()
-    {
+    if fdarray.is_null() || fds == 0 || fds > 65536 || !is_ledger_active() || is_in_reentrancy() {
         return orig(fdarray, fds, timeout);
     }
+    let deadline = if timeout < 0 {
+        None
+    } else {
+        Some(Instant::now() + Duration::from_millis(timeout as u64))
+    };
     let slice = std::slice::from_raw_parts_mut(fdarray, fds as usize);
-    let mut any_prefetched = false;
-    for item in slice.iter() {
-        if (item.events & 0x0300) != 0 && prefetch_available_bytes(item.fd as u64) > 0 {
-            any_prefetched = true;
-            break;
-        }
-    }
-    if !any_prefetched {
-        return orig(fdarray, fds, timeout);
-    }
-    let rc = orig(fdarray, fds, 0);
-    let mut base_ready = if rc < 0 {
+    let mut pid_before = real_current_pid_fast();
+
+    loop {
+        check_quiesce_barrier();
         for item in slice.iter_mut() {
             item.revents = 0;
         }
-        0usize
-    } else {
-        rc as usize
-    };
-    for item in slice.iter_mut() {
-        let req_read = item.events & 0x0300;
-        if req_read != 0 && prefetch_available_bytes(item.fd as u64) > 0 {
-            let was_unset = item.revents == 0;
-            item.revents |= if (req_read & 0x0100) != 0 {
-                0x0100
-            } else {
-                req_read
-            };
-            if was_unset {
-                base_ready += 1;
+        if HAS_PREFETCH_BYTES.load(Ordering::Acquire) {
+            let mut any_prefetched = false;
+            for item in slice.iter() {
+                if (item.events & 0x0300) != 0 && prefetch_available_bytes(item.fd as u64) > 0 {
+                    any_prefetched = true;
+                    break;
+                }
+            }
+            if any_prefetched {
+                let rc = {
+                    let _spg = SelectPollGuard::enter();
+                    orig(fdarray, fds, 0)
+                };
+                let mut base_ready = if rc < 0 {
+                    for item in slice.iter_mut() {
+                        item.revents = 0;
+                    }
+                    0usize
+                } else {
+                    rc as usize
+                };
+                for item in slice.iter_mut() {
+                    let req_read = item.events & 0x0300;
+                    if req_read != 0 && prefetch_available_bytes(item.fd as u64) > 0 {
+                        let was_unset = item.revents == 0;
+                        item.revents |= if (req_read & 0x0100) != 0 {
+                            0x0100
+                        } else {
+                            req_read
+                        };
+                        if was_unset {
+                            base_ready += 1;
+                        }
+                    }
+                }
+                check_quiesce_barrier();
+                return base_ready as i32;
             }
         }
+
+        let (slice_ms, is_final) = match deadline {
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    (0, true)
+                } else {
+                    let rem_ms = (dl - now).as_millis();
+                    if rem_ms <= 3 {
+                        (rem_ms.max(1) as i32, true)
+                    } else {
+                        (3, false)
+                    }
+                }
+            }
+            None => (3, false),
+        };
+        let rc = {
+            let _spg = SelectPollGuard::enter();
+            orig(fdarray, fds, slice_ms)
+        };
+        check_quiesce_barrier();
+        let pid_now = real_current_pid_fast();
+        if pid_now != pid_before {
+            pid_before = pid_now;
+            continue;
+        }
+        if rc != 0 || is_final {
+            return rc;
+        }
     }
-    base_ready as i32
 }
 
 pub unsafe extern "system" fn hook_wsa_event_select(
@@ -2122,8 +2288,6 @@ pub unsafe extern "system" fn hook_ws_accept(
         let has_sel = !ORIG_WS_SELECT.load(Ordering::Acquire).is_null()
             || !FN_WS_SELECT.load(Ordering::Acquire).is_null();
         if has_sel {
-            check_quiesce_barrier();
-            let _wait_cnt = KernelWaitCounter::enter();
             let mut pid_before = crate::arena::real_current_pid_fast();
             loop {
                 check_quiesce_barrier();
@@ -2137,16 +2301,29 @@ pub unsafe extern "system" fn hook_ws_accept(
                 };
                 let tv = WinTimeval {
                     tv_sec: 0,
-                    tv_usec: 25_000,
+                    tv_usec: 3_000,
                 };
                 let r = call_eff_ws_select(0, &mut rfds, null_mut(), &mut efds, &tv);
+                check_quiesce_barrier();
                 let pid_now = crate::arena::real_current_pid_fast();
                 if pid_now != pid_before {
                     pid_before = pid_now;
                     continue;
                 }
                 if r != 0 {
-                    break;
+                    let acc = {
+                        let _g = ReentrancyGuard::force_enter();
+                        call_orig_ws_accept(s, addr, addrlen)
+                    };
+                    if acc == usize::MAX && crate::arena::real_current_pid_fast() != pid_before {
+                        pid_before = crate::arena::real_current_pid_fast();
+                        continue;
+                    }
+                    if acc != usize::MAX {
+                        register_accepted_socket_from_listener(s, acc);
+                    }
+                    check_quiesce_barrier();
+                    return acc;
                 }
             }
         }
@@ -2158,6 +2335,7 @@ pub unsafe extern "system" fn hook_ws_accept(
     if acc != usize::MAX {
         register_accepted_socket_from_listener(s, acc);
     }
+    check_quiesce_barrier();
     acc
 }
 
@@ -2218,18 +2396,17 @@ pub unsafe extern "system" fn hook_ws_recv(
             } else {
                 None
             };
-            check_quiesce_barrier();
-            let _wait_cnt = KernelWaitCounter::enter();
             let mut pid_before = crate::arena::real_current_pid_fast();
             loop {
                 check_quiesce_barrier();
                 if !buf.is_null() && len > 0 {
                     let peek = (flags & MSG_PEEK_FLAG) != 0;
                     if let Some(n) = try_consume_prefetch_single(s as u64, buf, len as usize, peek) {
+                        check_quiesce_barrier();
                         return n as i32;
                     }
                 }
-                let mut wait_us = 25_000i32;
+                let mut wait_us = 3_000i32;
                 if let Some(dl) = deadline {
                     let now = Instant::now();
                     if now >= dl {
@@ -2237,7 +2414,7 @@ pub unsafe extern "system" fn hook_ws_recv(
                         return -1;
                     }
                     let rem_us = (dl - now).as_micros().max(1);
-                    if rem_us < 25_000 {
+                    if rem_us < 3_000 {
                         wait_us = rem_us as i32;
                     }
                 }
@@ -2254,19 +2431,29 @@ pub unsafe extern "system" fn hook_ws_recv(
                     tv_usec: wait_us,
                 };
                 let r = call_eff_ws_select(0, &mut rfds, null_mut(), &mut efds, &tv);
+                check_quiesce_barrier();
                 let pid_now = crate::arena::real_current_pid_fast();
                 if pid_now != pid_before {
                     pid_before = pid_now;
                     continue;
                 }
                 if r != 0 {
-                    break;
-                }
-            }
-            if !buf.is_null() && len > 0 {
-                let peek = (flags & MSG_PEEK_FLAG) != 0;
-                if let Some(n) = try_consume_prefetch_single(s as u64, buf, len as usize, peek) {
-                    return n as i32;
+                    if !buf.is_null() && len > 0 {
+                        let peek = (flags & MSG_PEEK_FLAG) != 0;
+                        if let Some(n) =
+                            try_consume_prefetch_single(s as u64, buf, len as usize, peek)
+                        {
+                            check_quiesce_barrier();
+                            return n as i32;
+                        }
+                    }
+                    let rc = call_orig_ws_recv(s, buf, len, flags);
+                    if rc < 0 && crate::arena::real_current_pid_fast() != pid_before {
+                        pid_before = crate::arena::real_current_pid_fast();
+                        continue;
+                    }
+                    check_quiesce_barrier();
+                    return rc;
                 }
             }
         }

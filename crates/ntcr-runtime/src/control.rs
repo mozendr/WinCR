@@ -6,8 +6,7 @@ use crate::arena::{
 };
 use crate::iocp::{snapshot_iocp_and_sockets, snapshot_virtual_tids};
 use crate::ledger::{
-    parked_or_waiting_worker_count, set_quiesce, snapshot_ledger, tracked_worker_count,
-    CreateThreadFn, ORIG_CREATE_THREAD,
+    set_quiesce, snapshot_ledger, CreateThreadFn, ORIG_CREATE_THREAD,
 };
 use ntcr_ipc::{
     decode_frame, encode_frame, ControlRequest, ControlResponse, ProbeCrtLayout,
@@ -37,6 +36,11 @@ use windows::Win32::System::Pipes::{
 use windows::Win32::System::Threading::{GetCurrentThreadId, Sleep};
 
 static CONTROL_TID: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+pub fn current_control_tid() -> u32 {
+    CONTROL_TID.load(Ordering::Acquire)
+}
 static CONTROL_READY: AtomicBool = AtomicBool::new(false);
 static CHECKPOINT_PREPARED: AtomicBool = AtomicBool::new(false);
 static WRITE_WATCH_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -362,6 +366,8 @@ fn build_snapshot(drain_iocp: bool, epoch_override: Option<u64>) -> RuntimeState
         gpu_staged_shm_payload_len,
         gpu_unsupported_reason,
     ) = crate::cuda::current_gpu_snapshot_fields();
+    let (workers_parked, all_workers_quiesced) =
+        crate::ledger::distinct_quiesced_workers_status();
     RuntimeStateSnapshot {
         pid,
         control_tid: CONTROL_TID.load(Ordering::Acquire),
@@ -375,7 +381,8 @@ fn build_snapshot(drain_iocp: bool, epoch_override: Option<u64>) -> RuntimeState
         process_cookie,
         sync_objects,
         tracked_worker_tids,
-        workers_parked: parked_or_waiting_worker_count(),
+        workers_parked,
+        all_workers_quiesced,
         iocp_ports,
         iocp_associations,
         queued_iocp_packets,
@@ -510,6 +517,10 @@ unsafe fn handle_one_client(pipe: HANDLE) {
                 Err(e) => ControlResponse::Error(e),
             }
         }
+        Ok(ControlRequest::ReleaseSealedGpuShm) => {
+            crate::cuda::release_exported_sealed_gpu_shm();
+            ControlResponse::Resumed
+        }
         Ok(ControlRequest::PrepareCheckpoint {
             quiesce_workers,
             parent_gpu_hints,
@@ -527,10 +538,9 @@ unsafe fn handle_one_client(pipe: HANDLE) {
                 SAVED_PRE_CKPT_EPOCH.store(prev_epoch, Ordering::Release);
                 if quiesce_workers {
                     set_quiesce(true);
-                    let full_target = tracked_worker_count().saturating_add(1);
                     let deadline = Instant::now() + Duration::from_millis(250);
                     loop {
-                        if parked_or_waiting_worker_count() >= full_target
+                        if crate::ledger::distinct_quiesced_workers_status().1
                             || Instant::now() >= deadline
                         {
                             break;
@@ -558,7 +568,10 @@ unsafe fn handle_one_client(pipe: HANDLE) {
                 }
             }
         }
-        Ok(ControlRequest::PrepareMigrationCutoverShm { parent_gpu_hints }) => {
+        Ok(ControlRequest::PrepareMigrationCutoverShm {
+            parent_gpu_hints,
+            parent_gpu_hints_shm,
+        }) => {
             if CHECKPOINT_PREPARED
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
@@ -570,17 +583,24 @@ unsafe fn handle_one_client(pipe: HANDLE) {
                 let prev_epoch = WRITE_WATCH_EPOCH.swap(0, Ordering::AcqRel);
                 SAVED_PRE_CKPT_EPOCH.store(prev_epoch, Ordering::Release);
                 set_quiesce(true);
-                let full_target = tracked_worker_count().saturating_add(1);
                 let deadline = Instant::now() + Duration::from_millis(350);
                 loop {
-                    if parked_or_waiting_worker_count() >= full_target
+                    if crate::ledger::distinct_quiesced_workers_status().1
                         || Instant::now() >= deadline
                     {
                         break;
                     }
                     Sleep(1);
                 }
-                match crate::cuda::quiesce_and_stage_gpu_snapshot_to_shm(&parent_gpu_hints) {
+                let resolved_hints_res = match parent_gpu_hints_shm {
+                    Some((ref shm_name, shm_len)) => {
+                        crate::cuda::read_parent_gpu_hints_from_shm(shm_name, shm_len)
+                    }
+                    None => Ok(parent_gpu_hints),
+                };
+                match resolved_hints_res
+                    .and_then(|hints| crate::cuda::quiesce_and_stage_gpu_snapshot_to_shm(&hints))
+                {
                     Ok(_) => {
                         lock_all_arenas_for_checkpoint();
                         ControlResponse::Prepared(build_snapshot(true, Some(prev_epoch)))
@@ -631,6 +651,15 @@ unsafe fn handle_one_client(pipe: HANDLE) {
         }
     }
     if owned_prepare && !delivered {
+        let saved_ep = SAVED_PRE_CKPT_EPOCH.swap(0, Ordering::AcqRel);
+        if saved_ep != 0 {
+            let _ = WRITE_WATCH_EPOCH.compare_exchange(
+                0,
+                saved_ep,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
         unlock_all_arenas_after_checkpoint();
         crate::cuda::resume_after_checkpoint();
         set_quiesce(false);
