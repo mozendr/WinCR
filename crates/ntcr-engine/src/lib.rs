@@ -44,6 +44,147 @@ pub fn absolutize_path(path: &Path) -> Result<PathBuf> {
     Ok(clean_win32_path(&normalized))
 }
 
+pub fn is_readable_pe_binary(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 64 {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut mz = [0u8; 2];
+    f.read_exact(&mut mz).is_ok() && mz == *b"MZ"
+}
+
+fn with_exe_suffixes(base: &Path) -> Vec<PathBuf> {
+    let mut out = vec![base.to_path_buf()];
+    if base.extension().is_none() {
+        out.push(base.with_extension("exe"));
+    }
+    out
+}
+
+pub fn resolve_executable_path(exe: &Path, working_dir: Option<&Path>) -> Result<PathBuf> {
+    let raw = exe.to_string_lossy();
+    let has_sep = exe.is_absolute() || raw.contains('\\') || raw.contains('/');
+    if has_sep {
+        if !exe.is_absolute() {
+            if let Some(wd) = working_dir {
+                for cand in with_exe_suffixes(&wd.join(exe)) {
+                    if is_readable_pe_binary(&cand) || cand.is_file() {
+                        return absolutize_path(&cand);
+                    }
+                }
+            }
+        }
+        for cand in with_exe_suffixes(exe) {
+            if is_readable_pe_binary(&cand) || cand.is_file() {
+                return absolutize_path(&cand);
+            }
+        }
+        return absolutize_path(exe);
+    }
+
+    if let Some(wd) = working_dir {
+        for cand in with_exe_suffixes(&wd.join(exe)) {
+            if is_readable_pe_binary(&cand) {
+                return absolutize_path(&cand);
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for cand in with_exe_suffixes(&cwd.join(exe)) {
+            if is_readable_pe_binary(&cand) {
+                return absolutize_path(&cand);
+            }
+        }
+    }
+
+    let lower = raw.to_ascii_lowercase();
+    if lower == "python" || lower == "python.exe" || lower == "python3" || lower == "python3.exe" {
+        if let Ok(ov) = std::env::var("WINCR_PYTHON") {
+            let p = PathBuf::from(ov.trim());
+            if is_readable_pe_binary(&p) {
+                return absolutize_path(&p);
+            }
+        }
+    }
+    if lower == "node" || lower == "node.exe" {
+        if let Ok(ov) = std::env::var("WINCR_NODE") {
+            let p = PathBuf::from(ov.trim());
+            if is_readable_pe_binary(&p) {
+                return absolutize_path(&p);
+            }
+        }
+    }
+
+    if let Some(path_os) = std::env::var_os("PATH") {
+        let leaf = if lower == "python3" || lower == "python3.exe" {
+            Path::new("python.exe")
+        } else {
+            exe
+        };
+        for dir in std::env::split_paths(&path_os) {
+            for cand in with_exe_suffixes(&dir.join(leaf)) {
+                if is_readable_pe_binary(&cand) {
+                    return absolutize_path(&cand);
+                }
+            }
+        }
+    }
+
+    if lower == "python" || lower == "python.exe" || lower == "python3" || lower == "python3.exe" {
+        let mut fallbacks: Vec<PathBuf> = Vec::new();
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let progs = PathBuf::from(local_app).join("Programs").join("Python");
+            for ver in ["Python313", "Python312", "Python311", "Python310"] {
+                fallbacks.push(progs.join(ver).join("python.exe"));
+            }
+        }
+        for ver in ["Python313", "Python312", "Python311", "Python310"] {
+            fallbacks.push(PathBuf::from(format!(r"C:\{ver}\python.exe")));
+            fallbacks.push(PathBuf::from(format!(r"C:\Program Files\{ver}\python.exe")));
+        }
+        for fb in fallbacks {
+            if is_readable_pe_binary(&fb) {
+                return absolutize_path(&fb);
+            }
+        }
+    }
+
+    if lower == "node" || lower == "node.exe" {
+        let mut fallbacks = vec![PathBuf::from(r"C:\Program Files\nodejs\node.exe")];
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            fallbacks.push(PathBuf::from(local_app).join("Programs").join("nodejs").join("node.exe"));
+        }
+        if let Ok(nvm) = std::env::var("NVM_SYMLINK") {
+            fallbacks.push(PathBuf::from(nvm).join("node.exe"));
+        }
+        for fb in fallbacks {
+            if is_readable_pe_binary(&fb) {
+                return absolutize_path(&fb);
+            }
+        }
+    }
+
+    bail!("executable '{}' not found on PATH or in working directory", exe.display())
+}
+
+pub fn locate_python_exe() -> Option<PathBuf> {
+    resolve_executable_path(Path::new("python.exe"), None)
+        .ok()
+        .filter(|p| is_readable_pe_binary(p))
+}
+
+pub fn locate_node_exe() -> Option<PathBuf> {
+    resolve_executable_path(Path::new("node.exe"), None)
+        .ok()
+        .filter(|p| is_readable_pe_binary(p))
+}
+
 pub fn locate_runtime_dll() -> Result<PathBuf> {
     if let Ok(env_p) = std::env::var(ENV_RUNTIME_DLL) {
         let p = PathBuf::from(env_p);
@@ -183,11 +324,12 @@ pub fn launch_instrumented_in_job(
 ) -> Result<(LaunchReceipt, HANDLE)> {
     let abs_dll = absolutize_path(runtime_dll)
         .with_context(|| format!("resolving {}", runtime_dll.display()))?;
-    let abs_exe = absolutize_path(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
     let abs_wd = match working_dir {
         Some(wd) => Some(absolutize_path(wd)?),
         None => None,
     };
+    let abs_exe = resolve_executable_path(exe_path, abs_wd.as_deref())
+        .unwrap_or_else(|_| absolutize_path(exe_path).unwrap_or_else(|_| exe_path.to_path_buf()));
 
     let exe_str = abs_exe.display().to_string();
     let cmdline = format_windows_cmdline(&exe_str, args);

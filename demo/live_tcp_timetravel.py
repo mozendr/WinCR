@@ -1,6 +1,7 @@
 import json
 import os
 import pathlib
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -10,7 +11,22 @@ import urllib.request
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 NTCR_EXE = REPO_ROOT / "target" / "release" / "ntcr.exe"
-NODE_EXE = pathlib.Path(r"C:\Program Files\nodejs\node.exe")
+
+
+def _resolve_node_exe() -> pathlib.Path:
+    ov = os.environ.get("WINCR_NODE", "").strip()
+    if ov and pathlib.Path(ov).is_file():
+        return pathlib.Path(ov).resolve()
+    found = shutil.which("node")
+    if found and pathlib.Path(found).is_file() and pathlib.Path(found).stat().st_size > 0:
+        return pathlib.Path(found).resolve()
+    fb = pathlib.Path(r"C:\Program Files\nodejs\node.exe")
+    if fb.is_file():
+        return fb
+    raise RuntimeError("node.exe not found on PATH")
+
+
+NODE_EXE = _resolve_node_exe()
 
 
 def ensure_built():

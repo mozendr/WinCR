@@ -1,6 +1,6 @@
 # WinCR
 
-Process checkpoint, restore, fast branching, and syscall rollback for x64 Windows in unprivileged user mode.
+Checkpoint, branch, and migrate live CPU and CUDA processes on x64 Windows in unprivileged user mode.
 
 Unlike Linux, Windows got no fork syscall. Copying raw memory from one Windows process into another faults inside ntdll because each PID initializes its own heap cookies, loader structures, and worker pools, while sockets, pipes, I/O completion ports, and WDDM GPU contexts remain bound to kernel handles. When a stateful Windows process crashes or needs isolated worker copies, the usual answer is a cold restart through CreateProcess.
 
@@ -48,104 +48,86 @@ Measured on Windows 11 x64 across CPython 3.13, Node.js 22.18, CUDA Driver API, 
 | Direct TCP crash recovery via socket escrow | Connection reset on TerminateProcess | 79 ms restore onto original SOCKET slot (97 ms to buffered reply) | No dropped bytes or client reconnect |
 | Relaxation solver crash at epoch 15 (32 MiB state) | 1,034 ms restart from epoch 0, 33.6 MiB full image | 237 ms resume from 1.8 MiB dirty page delta | 4.4x faster recovery, 18.3x smaller image |
 
-## Usage
+## Quickstart
 
-Build and run tests:
+Build the CLI and runtime DLLs:
 
 ```powershell
-$env:RUSTFLAGS="-D warnings"
 cargo build --release --workspace
-cargo test --release --workspace
 ```
 
-Launch a target, take a base and incremental checkpoint, restore after termination, and spawn four shared memory branches:
+Launch any Python, Node.js, native x64, or CUDA program under WinCR, take base and incremental checkpoints, restore after termination, or spawn four parallel branches sharing memory (and sealed VRAM weights):
 
 ```powershell
-New-Item -ItemType Directory -Force .\work | Out-Null
-.\target\release\ntcr.exe launch --cwd .\work --receipt .\work\launch.json -- .\target\release\ntcr-recursive-stepper.exe . 2
-$pid_target = (Get-Content .\work\launch.json | ConvertFrom-Json).launch.pid
+.\target\release\wincr.exe launch --pid-file app.pid -- python -u my_app.py
+$p = [int](Get-Content app.pid)
 
-.\target\release\ntcr.exe ckpt --pid $pid_target --out .\work\base.ckpt
-Set-Content .\work\gen_00.go 1
-.\target\release\ntcr.exe ckpt --pid $pid_target --parent .\work\base.ckpt --out .\work\delta.ckpt
-Stop-Process -Id $pid_target -Force
+.\target\release\wincr.exe ckpt --pid $p --out base.ckpt
+.\target\release\wincr.exe ckpt --pid $p --parent base.ckpt --out step2.ckpt --kill
 
-Set-Content .\work\gen_01.go 1
-.\target\release\ntcr.exe restore .\work\delta.ckpt --workspace .\work --strict-fidelity --wait-ms 5000
-.\target\release\ntcr.exe fork .\work\delta.ckpt --branches 4 --workspace .\work --out-dir .\work\forks --wait-ms 5000
+.\target\release\wincr.exe restore step2.ckpt
+.\target\release\wincr.exe fork step2.ckpt --branches 4
 ```
 
-Checkpoint and fork a CUDA Driver API workload with shared VRAM weights, or recover an unproxied TCP server across termination via socket escrow:
+Each forked branch receives an isolated filesystem overlay and output log under forks along with its branch index in WINCR_FORK_INDEX (queryable in Python through wincr_sdk.fork_index or in native code through GetEnvironmentVariableW). In CUDA workloads, sealing immutable model weight buffers once through wincr_sdk.seal_cuda_immutable or the C export ntcr_cuda_seal_immutable skips device to host copies on incremental dumps and shares one physical WIN32_KMT VRAM allocation across all branches.
+
+Attach directly to an already running process by PID without the launcher, dump and stop it, and restore it on a fresh PID:
 
 ```powershell
-Set-Content .\work\phase2.go 1
-.\target\release\ntcr.exe launch --cwd .\work --env NTCR_CUDA_WEIGHT_MIB=128 --receipt .\work\gpu.json -- .\target\release\ntcr-cuda-worker.exe .
-$gpu_pid = (Get-Content .\work\gpu.json | ConvertFrom-Json).launch.pid
-while (!(Test-Path .\work\phase2.ready)) { Start-Sleep -Milliseconds 20 }
-.\target\release\ntcr.exe ckpt --pid $gpu_pid --out .\work\gpu_base.ckpt
-Stop-Process -Id $gpu_pid -Force
-Set-Content .\work\finish.go 1
-.\target\release\ntcr.exe fork .\work\gpu_base.ckpt --branches 4 --workspace .\work --out-dir .\work\gpu_forks --wait-ms 15000
-
-Start-Process .\target\release\ntcr.exe -ArgumentList "escrow --ctl-pipe app_escrow"
-.\target\release\ntcr.exe launch --cwd .\work --env NTCR_TCP_ESCROW_PIPE=app_escrow --receipt .\work\tcp.json -- .\target\release\ntcr-tcp-escrow-worker.exe .
-$srv_pid = (Get-Content .\work\tcp.json | ConvertFrom-Json).launch.pid
-.\target\release\ntcr.exe ckpt --pid $srv_pid --out .\work\tcp_srv.ckpt
-Stop-Process -Id $srv_pid -Force
-.\target\release\ntcr.exe restore .\work\tcp_srv.ckpt --workspace .\work --tcp-escrow-pipe app_escrow --strict-fidelity
+$proc = Start-Process python -ArgumentList "-u my_worker.py" -PassThru
+.\target\release\wincr.exe ckpt --pid $proc.Id --out attached.ckpt --kill
+.\target\release\wincr.exe restore attached.ckpt
 ```
 
-Attach to an already running process without the launcher, restore it after termination, and branch from it:
+Migrate a running CPU or CUDA process live over TCP to another receiver without writing checkpoint files to disk (adding the WinCR stream proxy when migrating live external TCP client connections):
 
 ```powershell
-$proc = Start-Process C:\Python313\python.exe -ArgumentList "-c `"import time; time.sleep(60)`"" -PassThru
-.\target\release\ntcr.exe ckpt --pid $proc.Id --out .\work\attached.ckpt
-Stop-Process -Id $proc.Id -Force
-.\target\release\ntcr.exe restore .\work\attached.ckpt --workspace .\work
+.\target\release\wincr.exe migrate-recv --listen 0.0.0.0:9400 --token mig_secret --workspace .\work_dst --once
+.\target\release\wincr.exe migrate --pid $p --to 10.0.0.2:9400 --token mig_secret
+
+Start-Process .\target\release\wincr.exe -ArgumentList "proxy --listen 0.0.0.0:9000 --target 127.0.0.1:9001 --ctl-tcp 0.0.0.0:9002 --ctl-token proxy_secret --handoff-bind 0.0.0.0 --handoff-advertise 10.0.0.1"
+.\target\release\wincr.exe migrate --pid $srv_pid --to 10.0.0.2:9400 --token mig_secret --tcp-proxy-ctl 127.0.0.1:9002 --tcp-proxy-token proxy_secret
 ```
 
-Iterative dirty page dump, process tree migration with PID virtualization, and proxied TCP session handoff across backend restarts:
+Preserve unproxied external TCP connections across a local server crash via socket escrow, run iterative dirty page predumps, or checkpoint and restore a multi process tree:
 
 ```powershell
-.\target\release\ntcr.exe predump --pid $pid_target --out-dir .\work\predump --rounds 3 --interval-ms 100
+Start-Process .\target\release\wincr.exe -ArgumentList "escrow --ctl-pipe app_escrow"
+.\target\release\wincr.exe launch --pid-file srv.pid --env NTCR_TCP_ESCROW_PIPE=app_escrow -- python -u my_tcp_server.py
+$srv_pid = [int](Get-Content srv.pid)
+.\target\release\wincr.exe ckpt --pid $srv_pid --out srv.ckpt --kill
+.\target\release\wincr.exe restore srv.ckpt --tcp-escrow-pipe app_escrow --strict-fidelity
 
-.\target\release\ntcr.exe ckpt-tree --pid $root_pid --out-dir .\work\tree_ckpt
-.\target\release\ntcr.exe restore-tree .\work\tree_ckpt --strict-fidelity --virtualize-pid
-
-Start-Process .\target\release\ntcr.exe -ArgumentList "proxy --listen 127.0.0.1:9000 --target 127.0.0.1:9001 --ctl-pipe app_proxy"
-.\target\release\ntcr.exe restore .\work\session.ckpt --strict-fidelity --tcp-proxy-pipe app_proxy
+.\target\release\wincr.exe predump --pid $p --out-dir .\predump --rounds 3 --interval-ms 100
+.\target\release\wincr.exe ckpt-tree --pid $root_pid --out-dir .\tree_ckpt
+.\target\release\wincr.exe restore-tree .\tree_ckpt --strict-fidelity --virtualize-pid
 ```
 
-Stream a running CPU or CUDA process over TCP to a migration receiver without writing checkpoint files to disk, including live TCP session cutover:
+Run a workload under guarded syscall rollback, replay a recorded violation archive, or test parallel candidate policies from one checkpoint:
 
 ```powershell
-Start-Process .\target\release\ntcr.exe -ArgumentList "proxy --listen 0.0.0.0:9000 --target 127.0.0.1:9001 --ctl-tcp 0.0.0.0:9002 --ctl-token proxy_secret --handoff-bind 0.0.0.0 --handoff-advertise 127.0.0.1"
-Start-Process .\target\release\ntcr.exe -ArgumentList "migrate-recv --listen 0.0.0.0:9400 --token mig_secret --workspace .\work_dst --rebind-listen 127.0.0.1:0 --strict-fidelity --once"
-.\target\release\ntcr.exe migrate --pid $srv_pid --to 127.0.0.1:9400 --token mig_secret --max-rounds 4 --interval-ms 25 --tcp-proxy-ctl 127.0.0.1:9002 --tcp-proxy-token proxy_secret
+.\target\release\wincr.exe guard run --policy policy.json --workspace .\work --cow-overlay -- python agent.py
+.\target\release\wincr.exe guard replay --incident .\incidents_archive\incidents\inc-... --inject-lesson
+.\target\release\wincr.exe guard branch --ckpt .\sessions\...\checkpoints\gen_002.ntcr --worlds worlds.json --workspace .\work --commit-winner
 ```
 
-Syscall rollback, incident replay, and parallel policy branching:
-
-```powershell
-.\target\release\ntcr.exe guard run --policy policy.json --workspace .\work --cow-overlay -- .\target\release\ntcr-stateful-agent.exe .\work file_overwrite
-.\target\release\ntcr.exe guard replay --incident .\incidents_archive\incidents\inc-... --inject-lesson
-.\target\release\ntcr.exe guard branch --ckpt .\sessions\...\checkpoints\gen_002.ntcr --worlds worlds.json --workspace .\work --commit-winner
-```
-
-Run the standalone Python demos (additional research prototypes live in [experimental/README.md](experimental/README.md)):
+Run the self contained Python demos and full test suite (additional research prototypes live in [experimental/README.md](experimental/README.md)):
 
 ```powershell
 pip install -r demo/requirements.txt
-C:\Python313\python.exe demo\live_network_migration.py
-C:\Python313\python.exe demo\cuda_vmm_showcase.py
-C:\Python313\python.exe demo\zero_drop_tcp_migration.py
-C:\Python313\python.exe demo\multiprocess_tree_pipeline.py
-C:\Python313\python.exe demo\multiverse_forkserver.py
-C:\Python313\python.exe demo\iterative_predump_1gib.py
-C:\Python313\python.exe demo\live_tcp_timetravel.py
-C:\Python313\python.exe demo\fork_python_pool.py
-C:\Python313\python.exe demo\snapstart_node_service.py
-C:\Python313\python.exe demo\spot_crash_recovery.py
+python demo\live_network_migration.py
+python demo\cuda_vmm_showcase.py
+python demo\zero_drop_tcp_migration.py
+python demo\multiprocess_tree_pipeline.py
+python demo\multiverse_forkserver.py
+python demo\iterative_predump_1gib.py
+python demo\live_tcp_timetravel.py
+python demo\fork_python_pool.py
+python demo\snapstart_node_service.py
+python demo\spot_crash_recovery.py
+
+$env:RUSTFLAGS="-D warnings"
+cargo test --release --workspace -- --test-threads=1
 ```
 
 ## Limitations

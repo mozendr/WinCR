@@ -271,10 +271,10 @@ fn probe_pool_data_working_set_detailed(pids: &[u32]) -> (u64, u64, u64, Vec<f64
 }
 
 fn run_python_cow_pool_showcase(dll: &Path) -> Result<PythonCowPoolReport> {
-    let py_exe = Path::new(r"C:\Python313\python.exe");
-    if !py_exe.exists() {
-        bail!("C:\\Python313\\python.exe not found");
-    }
+    let Some(py_exe_buf) = ntcr_engine::locate_python_exe() else {
+        bail!("python.exe not found on PATH or standard Windows Python locations");
+    };
+    let py_exe = py_exe_buf.as_path();
 
     let workers = 8usize;
     let tensor_bytes: usize = 64 * 1024 * 1024;
@@ -596,10 +596,10 @@ fn poll_first_http_200(
 }
 
 fn run_nodejs_snapstart_showcase(dll: &Path) -> Result<NodejsSnapstartReport> {
-    let node_exe = Path::new(r"C:\Program Files\nodejs\node.exe");
-    if !node_exe.exists() {
-        bail!("C:\\Program Files\\nodejs\\node.exe not found");
-    }
+    let Some(node_exe_buf) = ntcr_engine::locate_node_exe() else {
+        bail!("node.exe not found on PATH or standard Windows Node.js locations");
+    };
+    let node_exe = node_exe_buf.as_path();
 
     let tmp = TempDir::new()?;
     let ws = tmp.path().join("node_ws");

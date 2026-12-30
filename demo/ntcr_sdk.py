@@ -27,6 +27,8 @@ def _runtime():
         _RT = ctypes.WinDLL("ntcr_runtime.dll")
         _RT.ntcr_action_boundary.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
         _RT.ntcr_action_boundary.restype = ctypes.c_uint32
+        _RT.ntcr_cuda_seal_immutable.argtypes = [ctypes.c_uint64]
+        _RT.ntcr_cuda_seal_immutable.restype = ctypes.c_int32
     return _RT
 
 
@@ -35,7 +37,12 @@ def is_supervised() -> bool:
 
 
 def branch_id() -> str:
-    return _win32_env("NTCR_BRANCH_ID")
+    return _win32_env("WINCR_BRANCH_ID") or _win32_env("NTCR_BRANCH_ID")
+
+
+def fork_index() -> int:
+    raw = _win32_env("WINCR_FORK_INDEX") or _win32_env("NTCR_FORK_INDEX")
+    return int(raw) if raw.isdigit() else -1
 
 
 def workspace_root() -> str:
@@ -49,6 +56,10 @@ def checkpoint(name: str) -> int:
     return _LAST_RC
 
 
+def seal_cuda_immutable(dptr: int) -> bool:
+    return int(_runtime().ntcr_cuda_seal_immutable(ctypes.c_uint64(dptr))) == 0
+
+
 def violations() -> list:
     p = _win32_env("NTCR_INBOX_PATH")
     if not p or not pathlib.Path(p).exists():
@@ -58,4 +69,4 @@ def violations() -> list:
 
 
 def rewound() -> bool:
-    return _LAST_RC != 0
+    return _LAST_RC > 0

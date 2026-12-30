@@ -2,6 +2,7 @@
 name = "ntcr"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [lib]
 name = "ntcr"
@@ -10,6 +11,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "ntcr"
 path = "src/main.rs"
+
+[[bin]]
+name = "wincr"
+path = "src/bin/wincr.rs"
 
 [dependencies]
 anyhow.workspace = true

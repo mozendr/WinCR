@@ -39,6 +39,16 @@ fn workload_bin(name: &str) -> PathBuf {
     p
 }
 
+fn python_exe_path() -> PathBuf {
+    ntcr_engine::locate_python_exe()
+        .expect("python.exe is required on PATH or standard Windows locations for CPython E2E verification")
+}
+
+fn node_exe_path() -> PathBuf {
+    ntcr_engine::locate_node_exe()
+        .expect("node.exe is required on PATH or standard Windows locations for Node.js E2E verification")
+}
+
 #[test]
 fn native_tensor_multithread_tls_unnamed_sync_and_cow_fork() {
     let tmp = TempDir::new().unwrap();
@@ -152,11 +162,8 @@ fn native_tensor_multithread_tls_unnamed_sync_and_cow_fork() {
 
 #[test]
 fn cpython_313_live_interpreter_checkpoint_and_3way_cow_fork() {
-    let py_exe = Path::new(r"C:\Python313\python.exe");
-    assert!(
-        py_exe.exists(),
-        "C:\\Python313\\python.exe is required for CPython E2E verification"
-    );
+    let py_exe_buf = python_exe_path();
+    let py_exe = py_exe_buf.as_path();
 
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path().join("py_ws");
@@ -1092,11 +1099,8 @@ fn nodejs_22_v8_live_http_server_checkpoint_restore_and_3way_cow_fork() {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 
-    let node_exe = Path::new(r"C:\Program Files\nodejs\node.exe");
-    assert!(
-        node_exe.exists(),
-        "C:\\Program Files\\nodejs\\node.exe is required for Node.js v22 V8 E2E verification"
-    );
+    let node_exe_buf = node_exe_path();
+    let node_exe = node_exe_buf.as_path();
 
     let http_get =
         |port: u16, req_path: &str, proc_handle: HANDLE, log_path: Option<&Path>| -> String {
@@ -1467,11 +1471,13 @@ fn nodejs_22_v8_live_http_server_checkpoint_restore_and_3way_cow_fork() {
 
 #[test]
 fn incremental_rw_ro_rw_and_connectex_delete_guard_verified() {
-    let py_exe = Path::new(r"C:\Python313\python.exe");
-    let node_exe = Path::new(r"C:\Program Files\nodejs\node.exe");
-    if !py_exe.exists() || !node_exe.exists() {
+    let (Some(py_exe_buf), Some(node_exe_buf)) =
+        (ntcr_engine::locate_python_exe(), ntcr_engine::locate_node_exe())
+    else {
         return;
-    }
+    };
+    let py_exe = py_exe_buf.as_path();
+    let node_exe = node_exe_buf.as_path();
 
     let dir = target_profile_dir();
     let dll = dir.join("ntcr_runtime.dll");
@@ -1629,8 +1635,8 @@ fn incremental_rw_ro_rw_and_connectex_delete_guard_verified() {
 fn hardware_write_watch_o_dirty_and_iterative_predump_restore() {
     use ntcr_engine::capture::predump_process;
 
-    let py_exe = Path::new(r"C:\Python313\python.exe");
-    assert!(py_exe.exists(), "C:\\Python313\\python.exe required");
+    let py_exe_buf = python_exe_path();
+    let py_exe = py_exe_buf.as_path();
 
     let dll = runtime_dll_path();
     let tmp = TempDir::new().unwrap();
@@ -1811,8 +1817,8 @@ fn coordinated_3proc_tree_pipes_shared_section_p2p_tcp_and_child_wait() {
     use ntcr_engine::capture::checkpoint_tree;
     use ntcr_engine::restore::restore_tree_handles_with_options;
 
-    let py_exe = Path::new(r"C:\Python313\python.exe");
-    assert!(py_exe.exists(), "C:\\Python313\\python.exe required");
+    let py_exe_buf = python_exe_path();
+    let py_exe = py_exe_buf.as_path();
 
     let dll = runtime_dll_path();
     let tmp = TempDir::new().unwrap();
@@ -2065,9 +2071,10 @@ fn zero_drop_external_tcp_client_across_nodejs_crash_and_periodic_timer_fidelity
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpStream;
 
-    let node_exe = Path::new(r"C:\Program Files\nodejs\node.exe");
-    let py_exe = Path::new(r"C:\Python313\python.exe");
-    assert!(node_exe.exists() && py_exe.exists());
+    let node_exe_buf = node_exe_path();
+    let py_exe_buf = python_exe_path();
+    let node_exe = node_exe_buf.as_path();
+    let py_exe = py_exe_buf.as_path();
 
     let dll = runtime_dll_path();
     let tmp = TempDir::new().unwrap();
@@ -2310,9 +2317,10 @@ fn p0_p1_write_watch_lifecycle_cow_recommit_proxy_isolation_and_65k_iocp() {
     use std::net::TcpStream;
     use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 
-    let py_exe = Path::new(r"C:\Python313\python.exe");
-    let node_exe = Path::new(r"C:\Program Files\nodejs\node.exe");
-    assert!(py_exe.exists() && node_exe.exists());
+    let py_exe_buf = python_exe_path();
+    let node_exe_buf = node_exe_path();
+    let py_exe = py_exe_buf.as_path();
+    let node_exe = node_exe_buf.as_path();
 
     let dll = runtime_dll_path();
     let tmp = TempDir::new().unwrap();
@@ -2839,8 +2847,8 @@ fn unlaunched_native_100k_heaps_aligned_crt_fds_tls_expansion_and_recursive_cr()
 
 #[test]
 fn unlaunched_live_cpython_313_open_files_threads_cow_fork_and_delta_cr() {
-    let py_exe = Path::new(r"C:\Python313\python.exe");
-    assert!(py_exe.exists());
+    let py_exe_buf = python_exe_path();
+    let py_exe = py_exe_buf.as_path();
     let dll = runtime_dll_path();
     let tmp = TempDir::new().unwrap();
     let ws = tmp.path().join("unlaunched_py_ws");
@@ -3735,8 +3743,8 @@ fn core_live_migration_diskless_precopy_cross_boot_reloc_and_abort_rollback() {
         migrate_process_live, start_migrate_receiver_once, MigrateRecvOptions, MigrateSendOptions,
     };
 
-    let py_exe = Path::new(r"C:\Python313\python.exe");
-    assert!(py_exe.exists());
+    let py_exe_buf = python_exe_path();
+    let py_exe = py_exe_buf.as_path();
     let dll = runtime_dll_path();
     let tmp = TempDir::new().unwrap();
     let src_ws = tmp.path().join("mig_host_a_ws");
@@ -3998,8 +4006,8 @@ fn core_live_migration_continuous_tcp_session_over_network_proxy_ctl() {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpStream;
 
-    let py_exe = Path::new(r"C:\Python313\python.exe");
-    assert!(py_exe.exists());
+    let py_exe_buf = python_exe_path();
+    let py_exe = py_exe_buf.as_path();
     let dll = runtime_dll_path();
     let tmp = TempDir::new().unwrap();
     let host_a_ws = tmp.path().join("tcp_mig_host_a");

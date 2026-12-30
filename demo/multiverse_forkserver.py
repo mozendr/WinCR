@@ -5,6 +5,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from rich import box
@@ -17,7 +18,22 @@ from rich.text import Text
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEMO_DIR = pathlib.Path(__file__).resolve().parent
 NTCR_EXE = REPO_ROOT / "target" / "release" / "ntcr.exe"
-PYTHON_EXE = pathlib.Path(r"C:\Python313\python.exe")
+
+
+def _resolve_python_exe() -> pathlib.Path:
+    ov = os.environ.get("WINCR_PYTHON", "").strip()
+    if ov and pathlib.Path(ov).is_file():
+        return pathlib.Path(ov).resolve()
+    cur = pathlib.Path(sys.executable)
+    if cur.is_file() and cur.stat().st_size > 0:
+        return cur.resolve()
+    found = shutil.which("python")
+    if found and pathlib.Path(found).is_file() and pathlib.Path(found).stat().st_size > 0:
+        return pathlib.Path(found).resolve()
+    raise RuntimeError("python.exe not found")
+
+
+PYTHON_EXE = _resolve_python_exe()
 
 BASE_RERANK_PY = "\n".join(
     [

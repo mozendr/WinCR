@@ -7,7 +7,9 @@ use crate::overlay::{
 use anyhow::{Context, Result};
 use ntcr_engine::capture::checkpoint_process_guarded;
 use ntcr_engine::restore::{restore_from_image, RestoreOptions};
-use ntcr_engine::{absolutize_path, launch_instrumented_in_job, write_receipt_atomic};
+use ntcr_engine::{
+    absolutize_path, launch_instrumented_in_job, resolve_executable_path, write_receipt_atomic,
+};
 use ntcr_format::hex_digest;
 use ntcr_ipc::{
     decode_frame, encode_frame, GuardPolicy, GuardToRuntimeMsg, RuntimeToGuardMsg, SyscallKind,
@@ -365,7 +367,7 @@ pub fn run_guarded_session(cfg: GuardRunConfig) -> Result<GuardSessionReceipt> {
     let abs_sessions_root = absolutize_path(&cfg.sessions_root)?;
     let abs_archive_root = absolutize_path(&cfg.archive_root)?;
     let abs_runtime_dll = absolutize_path(&cfg.runtime_dll)?;
-    let abs_exe = absolutize_path(&cfg.exe_path)?;
+    let abs_exe = resolve_executable_path(&cfg.exe_path, cfg.working_dir.as_deref())?;
     let abs_workspace = match &cfg.workspace_root {
         Some(ws) => {
             fs::create_dir_all(ws)?;
