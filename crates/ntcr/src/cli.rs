@@ -36,6 +36,7 @@ use windows::Win32::System::Threading::{
 
 #[derive(Parser)]
 #[command(
+    name = "wincr",
     version,
     about = "Checkpoint, branch, and migrate live CPU and CUDA processes on x64 Windows in unprivileged user mode."
 )]

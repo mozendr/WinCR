@@ -50,9 +50,13 @@ Measured on Windows 11 x64 across CPython 3.13, Node.js 22.18, CUDA Driver API, 
 
 ## Quickstart
 
-Build the CLI and runtime DLLs:
+Download the prebuilt Windows x64 archive from [Releases](https://github.com/mozendr/WinCR/releases) and run the built in benchmark suite directly, or compile the CLI and runtime DLLs from source:
 
 ```powershell
+Invoke-WebRequest -Uri https://github.com/mozendr/WinCR/releases/latest/download/wincr-v0.1.0-x86_64-pc-windows-msvc.zip -OutFile wincr.zip
+Expand-Archive wincr.zip -DestinationPath .\wincr
+.\wincr\wincr.exe showcase
+
 cargo build --release --workspace
 ```
 
@@ -69,7 +73,26 @@ $p = [int](Get-Content app.pid)
 .\target\release\wincr.exe fork step2.ckpt --branches 4
 ```
 
-Each forked branch receives an isolated filesystem overlay and output log under forks along with its branch index in WINCR_FORK_INDEX (queryable in Python through wincr_sdk.fork_index or in native code through GetEnvironmentVariableW). In CUDA workloads, sealing immutable model weight buffers once through wincr_sdk.seal_cuda_immutable or the C export ntcr_cuda_seal_immutable skips device to host copies on incremental dumps and shares one physical WIN32_KMT VRAM allocation across all branches.
+Each forked branch receives an isolated filesystem overlay and output log under forks along with its branch index in WINCR_FORK_INDEX (queryable in Python through wincr.fork_index or in native code through GetEnvironmentVariableW). In CUDA workloads, sealing immutable model weight buffers once through wincr.seal_cuda_immutable or the C export ntcr_cuda_seal_immutable skips device to host copies on incremental dumps and shares one physical WIN32_KMT VRAM allocation across all branches.
+
+From Python, install the local wincr package to checkpoint a warmed up interpreter in place and spawn copy on write worker branches directly:
+
+```powershell
+pip install .
+```
+
+```python
+import wincr
+
+state = [i * i for i in range(200_000)]
+
+snap = wincr.checkpoint("ready")
+if not snap.restored:
+    for worker in wincr.fork("ready", branches=4, wait_ms=5000):
+        print(worker.branch_id, worker.pid, worker.exit_code)
+else:
+    print("worker", wincr.fork_index(), len(state))
+```
 
 Attach directly to an already running process by PID without the launcher, dump and stop it, and restore it on a fresh PID:
 

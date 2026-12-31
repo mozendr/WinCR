@@ -1135,31 +1135,31 @@ pub fn run_showcase(selection: ShowcaseSelection) -> Result<ShowcaseSuiteReport>
 pub fn format_showcase_table(rep: &ShowcaseSuiteReport) -> String {
     let mut lines = Vec::new();
     lines.push("================================================================================".to_string());
-    lines.push(format!("  nt-cr Practical Impact Showcase | {}", rep.platform));
+    lines.push(format!("  WinCR Benchmark Suite | {}", rep.platform));
     lines.push("================================================================================".to_string());
 
     if let Some(py) = &rep.python_cow_pool {
         lines.push(String::new());
         lines.push(format!(
-            "[1] Windows Hardware-COW `fork` Pool vs Windows `spawn` ({}x CPython 3.13 Workers, {:.0} MiB + {} SHA-256 Index)",
+            "[1] Copy-on-Write Python Worker Branching ({}x CPython Workers, {:.0} MiB + {} SHA-256 Index)",
             py.workers, py.dataset_mib_per_worker, py.index_entries_per_worker
         ));
         lines.push(format!(
-            "    - Windows CreateProcess (`spawn`) x{} : {:>6} ms | {:>6.2} MiB private data RAM ({:>6.2} MiB COW-shared)",
+            "    Windows CreateProcess x{} : {:>6} ms | {:>6.2} MiB private RAM ({:>6.2} MiB shared)",
             py.workers,
             py.cold_windows_spawn_pool_ms,
             py.cold_pool_private_data_ram_mib,
             py.cold_pool_cow_shared_data_ram_mib
         ));
         lines.push(format!(
-            "    - nt-cr Hardware-COW `fork` x{}       : {:>6} ms | {:>6.2} MiB private data RAM ({:>6.2} MiB COW-shared)",
+            "    WinCR PAGE_WRITECOPY  x{} : {:>6} ms | {:>6.2} MiB private RAM ({:>6.2} MiB shared)",
             py.workers,
             py.ntcr_cow_fork_pool_ms,
             py.ntcr_pool_private_data_ram_mib,
             py.ntcr_pool_cow_shared_data_ram_mib
         ));
         lines.push(format!(
-            "    => Impact: {:.2}x faster worker scaling | {:.2} MiB net physical RAM saved ({:.2} MiB total incl. {:.2} MiB shared section vs {:.2} MiB spawn)",
+            "    Result: {:.2}x faster startup, {:.2} MiB physical RAM saved ({:.2} MiB total incl. {:.2} MiB section vs {:.2} MiB cold)",
             py.wall_clock_speedup_x,
             py.net_physical_ram_saved_mib,
             py.net_fork_physical_ram_mib,
@@ -1171,19 +1171,19 @@ pub fn format_showcase_table(rep: &ShowcaseSuiteReport) -> String {
     if let Some(nd) = &rep.nodejs_snapstart {
         lines.push(String::new());
         lines.push(format!(
-            "[2] Serverless Microservice SnapStart (Unmodified Node.js v22, {:.0} MiB V8 Table + {} JIT Closures, TCP :{})",
+            "[2] Node.js V8 HTTP Server Restore ({:.0} MiB V8 Table + {} JIT Closures, TCP :{})",
             nd.v8_lookup_table_mib, nd.jit_warmed_closures, nd.exact_port_preserved
         ));
         lines.push(format!(
-            "    - Cold V8 Boot + JIT -> First HTTP 200 : {:>6} ms (PID {})",
+            "    Cold V8 Boot + JIT to First HTTP 200 : {:>6} ms (PID {})",
             nd.cold_boot_to_first_http200_ms, nd.original_pid
         ));
         lines.push(format!(
-            "    - nt-cr SnapStart    -> First HTTP 200 : {:>6} ms (PID {}, {:.2} MiB COW image)",
+            "    WinCR Restore to First HTTP 200      : {:>6} ms (PID {}, {:.2} MiB image)",
             nd.snapstart_restore_to_first_http200_ms, nd.restored_pid, nd.snapshot_file_mib
         ));
         lines.push(format!(
-            "    => Impact: {:.2}x faster time-to-first-HTTP-200 on exact TCP port with V8 JIT & heap pre-warmed",
+            "    Result: {:.2}x faster startup on original TCP port with V8 JIT and heap preserved",
             nd.cold_start_speedup_x
         ));
     }
@@ -1191,26 +1191,26 @@ pub fn format_showcase_table(rep: &ShowcaseSuiteReport) -> String {
     if let Some(sp) = &rep.spot_recovery {
         lines.push(String::new());
         lines.push(format!(
-            "[3] DMTCP-Style Spot-VM Crash Recovery & Incremental Dirty-Page Checkpointing ({:.0} MiB Multi-Thread Solver)",
+            "[3] Incremental Dirty-Page Checkpointing and Crash Recovery ({:.0} MiB Multi-Thread Solver)",
             sp.grid_mib
         ));
         lines.push(format!(
-            "    - Full Checkpoint (Epoch 8)            : {:>6.2} MiB",
+            "    Base Checkpoint (Epoch 8)            : {:>6.2} MiB",
             sp.base_checkpoint_mib
         ));
         lines.push(format!(
-            "    - Incremental Checkpoint (Epoch {})    : {:>6.2} MiB ({} dirty 4K pages, {} us process freeze)",
+            "    Incremental Checkpoint (Epoch {})    : {:>6.2} MiB ({} dirty 4K pages, {} us freeze)",
             sp.resumed_from_epoch, sp.incremental_checkpoint_mib, sp.incremental_dirty_pages, sp.checkpoint_freeze_us
         ));
         lines.push(format!(
-            "    - Crash @ Epoch {}/{} -> Full Restart  : {:>6} ms | Incremental Restore -> Finish: {} ms",
+            "    Crash at Epoch {}/{} Full Restart   : {:>6} ms | Incremental Resume: {} ms",
             sp.preempted_at_epoch,
             sp.total_epochs,
             sp.full_recompute_from_zero_ms,
             sp.incremental_crash_recovery_ms
         ));
         lines.push(format!(
-            "    => Impact: {:.2}x smaller incremental checkpoint | {:.2}x faster crash recovery | BLAKE3 exact={}",
+            "    Result: {:.2}x smaller delta, {:.2}x faster recovery, BLAKE3 exact={}",
             sp.incremental_size_reduction_x,
             sp.recovery_speedup_x,
             sp.bitwise_identical_to_uninterrupted
@@ -1223,18 +1223,18 @@ pub fn format_showcase_table(rep: &ShowcaseSuiteReport) -> String {
             "[4] Pre-Syscall Rollback, Incident Replay, and Parallel Policy Branching".to_string(),
         );
         lines.push(format!(
-            "    - Trapped Operation                    : {} ({} bytes modified on disk)",
+            "    Trapped Operation                    : {} ({} bytes modified on disk)",
             ag.intercepted_attack, ag.production_config_bytes_corrupted
         ));
         lines.push(format!(
-            "    - Live Rollback & Recovery             : {} ms total session ({} cold start, {:.0} MiB warm RAM index & {} steps preserved)",
+            "    Live Rollback and Recovery           : {} ms total session ({} cold start, {:.0} MiB index and {} steps preserved)",
             ag.guarded_rollback_and_recovery_ms,
             ag.cold_starts_across_rollback,
             ag.warm_ram_index_mib,
             ag.committed_steps_preserved
         ));
         lines.push(format!(
-            "    - Incident Replay & Policy Matrix      : replay_ok={} | {} parallel policy worlds -> winner '{}'",
+            "    Incident Replay and Policy Matrix    : replay_ok={} | {} parallel policy worlds, winner '{}'",
             ag.counterfactual_replay_cured,
             ag.mcts_branch_worlds_evaluated,
             ag.mcts_winning_world_committed

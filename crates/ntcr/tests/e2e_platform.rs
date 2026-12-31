@@ -49,6 +49,27 @@ fn node_exe_path() -> PathBuf {
         .expect("node.exe is required on PATH or standard Windows locations for Node.js E2E verification")
 }
 
+fn has_cuda_gpu() -> bool {
+    unsafe {
+        let Ok(hmod) = windows::Win32::System::LibraryLoader::LoadLibraryA(windows::core::s!("nvcuda.dll")) else {
+            return false;
+        };
+        let Some(p_init) = windows::Win32::System::LibraryLoader::GetProcAddress(hmod, windows::core::s!("cuInit")) else {
+            return false;
+        };
+        let Some(p_cnt) = windows::Win32::System::LibraryLoader::GetProcAddress(hmod, windows::core::s!("cuDeviceGetCount")) else {
+            return false;
+        };
+        let cu_init: unsafe extern "system" fn(u32) -> i32 = std::mem::transmute(p_init);
+        let cu_cnt: unsafe extern "system" fn(*mut i32) -> i32 = std::mem::transmute(p_cnt);
+        if cu_init(0) != 0 {
+            return false;
+        }
+        let mut count = 0i32;
+        cu_cnt(&mut count) == 0 && count > 0
+    }
+}
+
 #[test]
 fn native_tensor_multithread_tls_unnamed_sync_and_cow_fork() {
     let tmp = TempDir::new().unwrap();
@@ -3041,11 +3062,12 @@ fn unlaunched_live_cpython_313_open_files_threads_cow_fork_and_delta_cr() {
 #[test]
 fn unlaunched_live_ffmpeg_mid_transcode_checkpoint_kill_and_restore() {
     let mut cands = vec![
+        PathBuf::from(r"C:\ProgramData\chocolatey\lib\ffmpeg\tools\ffmpeg\bin\ffmpeg.exe"),
         PathBuf::from(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe"),
         std::env::var("USERPROFILE")
             .map(PathBuf::from)
             .unwrap_or_default()
-            .join(r"scoop\shims\ffmpeg.exe"),
+            .join(r"scoop\apps\ffmpeg\current\bin\ffmpeg.exe"),
     ];
     if let Ok(up) = std::env::var("USERPROFILE") {
         let winget = PathBuf::from(up).join(r"AppData\Local\Microsoft\WinGet\Packages");
@@ -3061,7 +3083,21 @@ fn unlaunched_live_ffmpeg_mid_transcode_checkpoint_kill_and_restore() {
             }
         }
     }
-    let Some(ffmpeg_exe) = cands.into_iter().find(|p| p.exists()) else {
+    let Some(ffmpeg_exe) = cands.into_iter().find(|p| {
+        if !p.is_file() {
+            return false;
+        }
+        if fs::metadata(p).map(|m| m.len() < 500_000).unwrap_or(true) {
+            return false;
+        }
+        Command::new(p)
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("libx264"))
+            .unwrap_or(false)
+    }) else {
         return;
     };
 
@@ -3170,7 +3206,7 @@ fn unlaunched_live_ffmpeg_mid_transcode_checkpoint_kill_and_restore() {
 
 #[test]
 fn core_cuda_vmm_hibernation_incremental_skip_and_fail_closed() {
-    if !Path::new(r"C:\Windows\System32\nvcuda.dll").exists() {
+    if !has_cuda_gpu() {
         return;
     }
 
@@ -3390,7 +3426,7 @@ fn core_cuda_vmm_hibernation_incremental_skip_and_fail_closed() {
 
 #[test]
 fn core_cuda_shared_vram_weights_four_way_fork() {
-    if !Path::new(r"C:\Windows\System32\nvcuda.dll").exists() {
+    if !has_cuda_gpu() {
         return;
     }
 
@@ -4222,6 +4258,9 @@ fn core_live_migration_continuous_tcp_session_over_network_proxy_ctl() {
 
 #[test]
 fn core_live_migration_cuda_ptx_round0_sealed_weights_and_cutover_delta() {
+    if !has_cuda_gpu() {
+        return;
+    }
     use ntcr_engine::migrate::{
         migrate_process_live, start_migrate_receiver_once, MigrateRecvOptions, MigrateSendOptions,
     };

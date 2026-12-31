@@ -1,8 +1,15 @@
 /target
+/experimental/target
 *.ntcr
+*.ckpt
 *.pdb
 *.log
 /sessions
 /incidents
 __pycache__/
 *.pyc
+*.egg-info/
+/python/*.egg-info/
+/python/wincr/bin/
+/build
+/dist

@@ -15,7 +15,7 @@ fn practical_impact_showcase_cli_benchmarks_end_to_end() {
 
     let rep = run_showcase(ShowcaseSelection::All).unwrap();
     let rendered = format_showcase_table(&rep);
-    assert!(rendered.contains("nt-cr Practical Impact Showcase"));
+    assert!(rendered.contains("WinCR Benchmark Suite"));
 
     let py = rep.python_cow_pool.unwrap();
     assert!(py.all_outputs_verified);
