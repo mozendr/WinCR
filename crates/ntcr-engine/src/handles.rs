@@ -1379,7 +1379,7 @@ pub fn capture_process_handles_with_probe(
                 }
             }
             "Timer" | "IRTimer" => {
-                if runtime_state.is_some() && (entry.GrantedAccess & 0x0001) == 0 {
+                if runtime_state.is_some() && (entry.GrantedAccess & 0x0010_0001) == 0 {
                     continue;
                 }
                 let name = query_object_string_sync(dup, 1).unwrap_or_default();
@@ -2458,6 +2458,7 @@ pub fn reconstruct_handles_exact_ext(
     };
 
     let mut fresh_stdio: HashMap<u64, AutoHandle> = HashMap::new();
+    let mut orig_fresh_stdio_val: HashMap<u64, u64> = HashMap::new();
     if params != 0 {
         for off in [0x20u64, 0x28, 0x30] {
             let fval = read_remote_u64(h_child, params + off).unwrap_or(0);
@@ -2477,11 +2478,19 @@ pub fn reconstruct_handles_exact_ext(
                 .is_ok()
                     && !local_dup.is_invalid()
                 {
+                    orig_fresh_stdio_val.insert(off, fval);
                     fresh_stdio.insert(off, AutoHandle(local_dup));
                 }
             }
         }
     }
+    let saved_slots: HashSet<u64> = saved
+        .iter()
+        .map(|r| r.handle_value)
+        .chain(wait_packets.iter().map(|w| w.packet_handle))
+        .filter(|&v| v != 0)
+        .collect();
+    let mut restored_stdio_val: HashMap<u64, u64> = HashMap::new();
 
     let mut sorted: Vec<&HandleRecord> = saved.iter().collect();
     sorted.sort_by_key(|r| r.handle_value);
@@ -2547,6 +2556,7 @@ pub fn reconstruct_handles_exact_ext(
                                     None,
                                 );
                             }
+                            restored_stdio_val.insert(param_off, placed);
                         }
                     }
                     report.exact_restored += 1;
@@ -2576,6 +2586,7 @@ pub fn reconstruct_handles_exact_ext(
                         && fresh_std == rec.handle_value
                         && remote_slot_is_occupied(h_child, rec.handle_value)
                     {
+                        restored_stdio_val.insert(param_off, rec.handle_value);
                         report.exact_restored += 1;
                         continue;
                     }
@@ -2597,6 +2608,7 @@ pub fn reconstruct_handles_exact_ext(
                                     None,
                                 );
                             }
+                            restored_stdio_val.insert(param_off, placed);
                         }
                         report.exact_restored += 1;
                         continue;
@@ -2689,6 +2701,7 @@ pub fn reconstruct_handles_exact_ext(
                                     None,
                                 );
                             }
+                            restored_stdio_val.insert(param_off, placed);
                         }
                     }
                     report.exact_restored += 1;
@@ -2764,6 +2777,7 @@ pub fn reconstruct_handles_exact_ext(
                 if fresh_std == rec.handle_value
                     && remote_slot_is_occupied(h_child, rec.handle_value)
                 {
+                    restored_stdio_val.insert(param_off, rec.handle_value);
                     report.exact_restored += 1;
                 } else if let Some(placed) =
                     dup_to_exact_slot(h_child, h_local, rec.handle_value, true, &mut spacers)
@@ -2778,6 +2792,7 @@ pub fn reconstruct_handles_exact_ext(
                             None,
                         );
                     }
+                    restored_stdio_val.insert(param_off, placed);
                     report.exact_restored += 1;
                 }
             }
@@ -2914,6 +2929,69 @@ pub fn reconstruct_handles_exact_ext(
 
     for sp in spacers {
         close_remote_handle(h_child, sp);
+    }
+
+    if params != 0 {
+        let mut shared_relocated: HashMap<u64, u64> = HashMap::new();
+        for (&off, &placed_val) in &restored_stdio_val {
+            if let Some(&orig_val) = orig_fresh_stdio_val.get(&off) {
+                shared_relocated.entry(orig_val).or_insert(placed_val);
+            }
+        }
+        for off in [0x20u64, 0x28, 0x30] {
+            if restored_stdio_val.contains_key(&off) {
+                continue;
+            }
+            let Some(&orig_val) = orig_fresh_stdio_val.get(&off) else {
+                continue;
+            };
+            let cur_val = read_remote_u64(h_child, params + off).unwrap_or(0);
+            let needs_reloc = cur_val == 0
+                || saved_slots.contains(&cur_val)
+                || !remote_slot_is_occupied(h_child, cur_val);
+            if !needs_reloc {
+                shared_relocated.entry(orig_val).or_insert(cur_val);
+                continue;
+            }
+            let new_val = if let Some(&existing) = shared_relocated.get(&orig_val) {
+                Some(existing)
+            } else if let Some(saved_dup) = fresh_stdio.get(&off) {
+                let mut new_h = HANDLE::default();
+                let ok = unsafe {
+                    DuplicateHandle(
+                        GetCurrentProcess(),
+                        saved_dup.0,
+                        h_child,
+                        &mut new_h,
+                        0,
+                        true,
+                        DUPLICATE_SAME_ACCESS,
+                    )
+                }
+                .is_ok();
+                if ok && !new_h.is_invalid() && !new_h.0.is_null() {
+                    let v = new_h.0 as u64;
+                    shared_relocated.insert(orig_val, v);
+                    Some(v)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(placed) = new_val {
+                let bytes = placed.to_le_bytes();
+                unsafe {
+                    let _ = WriteProcessMemory(
+                        h_child,
+                        (params + off) as usize as *const c_void,
+                        bytes.as_ptr() as *const c_void,
+                        8,
+                        None,
+                    );
+                }
+            }
+        }
     }
 
     if strict_fidelity && (!report.failed_slots.is_empty() || report.approximated_timers > 0) {

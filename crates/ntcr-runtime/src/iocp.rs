@@ -757,50 +757,54 @@ pub unsafe extern "system" fn hook_rtl_wait_on_address(
     };
 
     check_quiesce_barrier();
-    let _wait_cnt = KernelWaitCounter::enter();
-    let addr_u64 = address as u64;
-    let mut cur_tid = GetCurrentThreadId();
-    let mut cur_pid = real_current_pid_fast();
-    let slot = futex_register_waiter(cur_tid, addr_u64);
+    let st = (|| {
+        let _wait_cnt = KernelWaitCounter::enter();
+        let addr_u64 = address as u64;
+        let mut cur_tid = GetCurrentThreadId();
+        let mut cur_pid = real_current_pid_fast();
+        let slot = futex_register_waiter(cur_tid, addr_u64);
 
-    struct FutexSlotGuard(Option<usize>);
-    impl Drop for FutexSlotGuard {
-        fn drop(&mut self) {
-            if let Some(idx) = self.0 {
-                unsafe { futex_clear_waiter(idx) };
+        struct FutexSlotGuard(Option<usize>);
+        impl Drop for FutexSlotGuard {
+            fn drop(&mut self) {
+                if let Some(idx) = self.0 {
+                    unsafe { futex_clear_waiter(idx) };
+                }
             }
         }
-    }
-    let _slot_guard = FutexSlotGuard(slot);
+        let _slot_guard = FutexSlotGuard(slot);
 
-    loop {
-        if is_quiesce_requested() {
-            check_quiesce_barrier();
-        }
-        if !futex_values_equal(address, compare_address, address_size).unwrap_or(false) {
-            return 0;
-        }
-        let mut slice_100ns: i64 = -200_000;
-        if let Some(dl) = deadline {
-            let now = Instant::now();
-            if now >= dl {
-                return STATUS_TIMEOUT_CODE;
+        loop {
+            if is_quiesce_requested() {
+                check_quiesce_barrier();
             }
-            let rem_100ns = ((dl - now).as_nanos() / 100).max(1) as i64;
-            if rem_100ns < 200_000 {
-                slice_100ns = -rem_100ns;
+            if !futex_values_equal(address, compare_address, address_size).unwrap_or(false) {
+                return 0;
+            }
+            let mut slice_100ns: i64 = -200_000;
+            if let Some(dl) = deadline {
+                let now = Instant::now();
+                if now >= dl {
+                    return STATUS_TIMEOUT_CODE;
+                }
+                let rem_100ns = ((dl - now).as_nanos() / 100).max(1) as i64;
+                if rem_100ns < 200_000 {
+                    slice_100ns = -rem_100ns;
+                }
+            }
+            let _ = call_orig_nt_wait_alert_tid(address as *mut c_void, &mut slice_100ns);
+            let now_pid = real_current_pid_fast();
+            if now_pid != cur_pid {
+                cur_pid = now_pid;
+                cur_tid = GetCurrentThreadId();
+                if let Some(idx) = slot {
+                    futex_update_waiter(idx, cur_tid, addr_u64);
+                }
             }
         }
-        let _ = call_orig_nt_wait_alert_tid(address as *mut c_void, &mut slice_100ns);
-        let now_pid = real_current_pid_fast();
-        if now_pid != cur_pid {
-            cur_pid = now_pid;
-            cur_tid = GetCurrentThreadId();
-            if let Some(idx) = slot {
-                futex_update_waiter(idx, cur_tid, addr_u64);
-            }
-        }
-    }
+    })();
+    check_quiesce_barrier();
+    st
 }
 
 pub unsafe extern "system" fn hook_wait_on_address(
@@ -890,23 +894,17 @@ pub unsafe extern "system" fn hook_nt_wait_for_alert_by_thread_id(
     if !is_ledger_active() || is_in_reentrancy() {
         return call_orig_nt_wait_alert_tid(address, timeout);
     }
-    check_quiesce_barrier();
-    let st = {
-        let _wait_cnt = KernelWaitCounter::enter();
-        let mut pid_before = real_current_pid_fast();
-        loop {
-            let st = call_orig_nt_wait_alert_tid(address, timeout);
-            if real_current_pid_fast() != pid_before {
-                pid_before = real_current_pid_fast();
-                if st != 0 {
-                    continue;
-                }
+    let mut pid_before = real_current_pid_fast();
+    loop {
+        let st = call_orig_nt_wait_alert_tid(address, timeout);
+        if real_current_pid_fast() != pid_before {
+            pid_before = real_current_pid_fast();
+            if st != 0 {
+                continue;
             }
-            break st;
         }
-    };
-    check_quiesce_barrier();
-    st
+        return st;
+    }
 }
 
 pub unsafe extern "system" fn hook_nt_create_io_completion(

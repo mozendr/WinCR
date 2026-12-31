@@ -289,7 +289,6 @@ dependencies = [
  "serde",
  "serde_json",
  "windows",
- "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -300,7 +299,6 @@ dependencies = [
  "bincode",
  "blake3",
  "serde",
- "serde_json",
  "thiserror",
 ]
 
@@ -309,12 +307,10 @@ name = "ntcr-guard"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bincode",
  "blake3",
  "ntcr-engine",
  "ntcr-format",
  "ntcr-ipc",
- "ntcr-sys",
  "serde",
  "serde_json",
  "walkdir",
@@ -328,8 +324,6 @@ dependencies = [
  "anyhow",
  "bincode",
  "serde",
- "serde_json",
- "windows",
 ]
 
 [[package]]
@@ -353,10 +347,8 @@ dependencies = [
  "ntcr-format",
  "ntcr-ipc",
  "ntcr-sys",
- "serde",
  "serde_json",
  "windows",
- "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -366,7 +358,6 @@ dependencies = [
  "anyhow",
  "blake3",
  "windows",
- "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -695,15 +686,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4cd9b125c486025df0eabcb585e62173c6c9eddcec5d117d3b6e8c30e2ee4d10"
 dependencies = [
  "windows-result",
- "windows-targets",
-]
-
-[[package]]
-name = "windows-sys"
-version = "0.59.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
-dependencies = [
  "windows-targets",
 ]
 

@@ -639,16 +639,10 @@ pub fn query_self_lazy_working_set(total_bytes: u64) -> Result<WorkingSetRangeSt
 
 fn locate_postcopy_worker() -> Result<PathBuf> {
     let self_exe = std::env::current_exe()?;
-    if let Some(dir) = self_exe.parent() {
-        let p1 = dir.join("exp-postcopy-worker.exe");
-        if p1.exists() {
-            return Ok(p1);
-        }
-        if let Some(parent) = dir.parent() {
-            let p2 = parent.join("exp-postcopy-worker.exe");
-            if p2.exists() {
-                return Ok(p2);
-            }
+    for dir in self_exe.ancestors().skip(1).take(6) {
+        let cand = dir.join("exp-postcopy-worker.exe");
+        if cand.exists() {
+            return Ok(cand);
         }
     }
     bail!("missing exp-postcopy-worker.exe")

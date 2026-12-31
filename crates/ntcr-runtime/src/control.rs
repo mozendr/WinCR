@@ -1,8 +1,8 @@
 use crate::arena::{
     active_virtual_pid, canonical_process_cookie, lock_all_arenas_for_checkpoint,
-    real_current_pid_fast, snapshot_arena_extents, snapshot_frozen_heap_metadata,
-    snapshot_live_process_heap_chunks, snapshot_mirror_mapped_ranges,
-    unlock_all_arenas_after_checkpoint, ReentrancyGuard,
+    real_current_pid_fast, refresh_locked_arena_extents, snapshot_arena_extents,
+    snapshot_frozen_heap_metadata, snapshot_live_process_heap_chunks,
+    snapshot_mirror_mapped_ranges, unlock_all_arenas_after_checkpoint, ReentrancyGuard,
 };
 use crate::iocp::{snapshot_iocp_and_sockets, snapshot_virtual_tids};
 use crate::ledger::{
@@ -34,7 +34,7 @@ use windows::Win32::System::Pipes::{
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, Sleep, THREAD_PRIORITY_ABOVE_NORMAL,
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 
 static CONTROL_TID: AtomicU32 = AtomicU32::new(0);
@@ -322,9 +322,15 @@ pub unsafe fn start_control_server() {
             if CONTROL_READY.load(Ordering::Acquire) {
                 break;
             }
-            Sleep(1);
+            control_sleep_1ms();
         }
     }
+}
+
+#[inline]
+unsafe fn control_sleep_1ms() {
+    let mut rel_1ms: i64 = -10_000;
+    let _ = crate::ledger::call_orig_nt_delay_exec(0, &mut rel_1ms);
 }
 
 fn build_snapshot(drain_iocp: bool, epoch_override: Option<u64>) -> RuntimeStateSnapshot {
@@ -444,7 +450,7 @@ unsafe extern "system" fn control_loop(_param: *mut c_void) -> u32 {
             ),
         };
         if pipe.is_invalid() {
-            Sleep(5);
+            control_sleep_1ms();
             continue;
         }
         CTL_PIPE_SLOT_A.store(pipe.0 as u64, Ordering::Release);
@@ -503,6 +509,7 @@ unsafe fn handle_one_client(pipe: HANDLE) {
 
     let decoded_req = decode_frame::<ControlRequest>(&payload);
     let mut owned_prepare = false;
+    let mut preallocated_wire_frame: Option<Vec<u8>> = None;
     let resp = match decoded_req {
         Ok(ControlRequest::Ping) => ControlResponse::Pong {
             pid: real_current_pid_fast(),
@@ -546,8 +553,8 @@ unsafe fn handle_one_client(pipe: HANDLE) {
                 SAVED_PRE_CKPT_EPOCH.store(prev_epoch, Ordering::Release);
                 if quiesce_workers {
                     set_quiesce(true);
-                    let park_deadline = Instant::now() + Duration::from_millis(80);
-                    let full_deadline = Instant::now() + Duration::from_millis(260);
+                    let park_deadline = Instant::now() + Duration::from_millis(120);
+                    let full_deadline = Instant::now() + Duration::from_millis(600);
                     loop {
                         let now = Instant::now();
                         if crate::ledger::distinct_parked_workers_status().1 {
@@ -559,7 +566,7 @@ unsafe fn handle_one_client(pipe: HANDLE) {
                         {
                             break;
                         }
-                        Sleep(1);
+                        control_sleep_1ms();
                     }
                 }
                 match crate::cuda::quiesce_and_stage_gpu_snapshot(
@@ -567,8 +574,36 @@ unsafe fn handle_one_client(pipe: HANDLE) {
                     parent_gpu_hints_file.as_deref(),
                 ) {
                     Ok(_) => {
+                        let mut snap = build_snapshot(true, Some(prev_epoch));
+                        if snap.heap_arena_extents.capacity() < 4096 {
+                            snap.heap_arena_extents
+                                .reserve(4096 - snap.heap_arena_extents.len());
+                        }
+                        if snap.valloc_arena_extents.capacity() < 4096 {
+                            snap.valloc_arena_extents
+                                .reserve(4096 - snap.valloc_arena_extents.len());
+                        }
+                        if snap.extent_generations.capacity() < 8192 {
+                            snap.extent_generations
+                                .reserve(8192 - snap.extent_generations.len());
+                        }
+                        let est = bincode::serialized_size(&snap).unwrap_or(65536) as usize;
+                        let mut frame_buf = vec![0u8; 4 + est + 131072];
                         lock_all_arenas_for_checkpoint();
-                        ControlResponse::Prepared(build_snapshot(true, Some(prev_epoch)))
+                        refresh_locked_arena_extents(
+                            &mut snap.heap_arena_extents,
+                            &mut snap.valloc_arena_extents,
+                            &mut snap.extent_generations,
+                        );
+                        let out_resp = ControlResponse::Prepared(snap);
+                        let mut cur = std::io::Cursor::new(&mut frame_buf[4..]);
+                        if bincode::serialize_into(&mut cur, &out_resp).is_ok() {
+                            let plen = cur.position() as usize;
+                            frame_buf[0..4].copy_from_slice(&(plen as u32).to_le_bytes());
+                            frame_buf.truncate(4 + plen);
+                            preallocated_wire_frame = Some(frame_buf);
+                        }
+                        out_resp
                     }
                     Err(gpu_err) => {
                         SAVED_PRE_CKPT_EPOCH.store(0, Ordering::Release);
@@ -597,8 +632,8 @@ unsafe fn handle_one_client(pipe: HANDLE) {
                 let prev_epoch = WRITE_WATCH_EPOCH.swap(0, Ordering::AcqRel);
                 SAVED_PRE_CKPT_EPOCH.store(prev_epoch, Ordering::Release);
                 set_quiesce(true);
-                let park_deadline = Instant::now() + Duration::from_millis(80);
-                let full_deadline = Instant::now() + Duration::from_millis(350);
+                let park_deadline = Instant::now() + Duration::from_millis(120);
+                let full_deadline = Instant::now() + Duration::from_millis(600);
                 loop {
                     let now = Instant::now();
                     if crate::ledger::distinct_parked_workers_status().1 {
@@ -610,7 +645,7 @@ unsafe fn handle_one_client(pipe: HANDLE) {
                     {
                         break;
                     }
-                    Sleep(1);
+                    control_sleep_1ms();
                 }
                 let resolved_hints_res = match parent_gpu_hints_shm {
                     Some((ref shm_name, shm_len)) => {
@@ -622,8 +657,36 @@ unsafe fn handle_one_client(pipe: HANDLE) {
                     .and_then(|hints| crate::cuda::quiesce_and_stage_gpu_snapshot_to_shm(&hints))
                 {
                     Ok(_) => {
+                        let mut snap = build_snapshot(true, Some(prev_epoch));
+                        if snap.heap_arena_extents.capacity() < 4096 {
+                            snap.heap_arena_extents
+                                .reserve(4096 - snap.heap_arena_extents.len());
+                        }
+                        if snap.valloc_arena_extents.capacity() < 4096 {
+                            snap.valloc_arena_extents
+                                .reserve(4096 - snap.valloc_arena_extents.len());
+                        }
+                        if snap.extent_generations.capacity() < 8192 {
+                            snap.extent_generations
+                                .reserve(8192 - snap.extent_generations.len());
+                        }
+                        let est = bincode::serialized_size(&snap).unwrap_or(65536) as usize;
+                        let mut frame_buf = vec![0u8; 4 + est + 131072];
                         lock_all_arenas_for_checkpoint();
-                        ControlResponse::Prepared(build_snapshot(true, Some(prev_epoch)))
+                        refresh_locked_arena_extents(
+                            &mut snap.heap_arena_extents,
+                            &mut snap.valloc_arena_extents,
+                            &mut snap.extent_generations,
+                        );
+                        let out_resp = ControlResponse::Prepared(snap);
+                        let mut cur = std::io::Cursor::new(&mut frame_buf[4..]);
+                        if bincode::serialize_into(&mut cur, &out_resp).is_ok() {
+                            let plen = cur.position() as usize;
+                            frame_buf[0..4].copy_from_slice(&(plen as u32).to_le_bytes());
+                            frame_buf.truncate(4 + plen);
+                            preallocated_wire_frame = Some(frame_buf);
+                        }
+                        out_resp
                     }
                     Err(gpu_err) => {
                         SAVED_PRE_CKPT_EPOCH.store(0, Ordering::Release);
@@ -662,7 +725,8 @@ unsafe fn handle_one_client(pipe: HANDLE) {
     };
 
     let mut delivered = false;
-    if let Ok(frame) = encode_frame(&resp) {
+    let wire_opt = preallocated_wire_frame.or_else(|| encode_frame(&resp).ok());
+    if let Some(frame) = wire_opt {
         let mut written = 0u32;
         if WriteFile(pipe, Some(&frame), Some(&mut written), None).is_ok()
             && written as usize == frame.len()

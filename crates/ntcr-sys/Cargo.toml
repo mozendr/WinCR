@@ -7,4 +7,3 @@ edition.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 windows.workspace = true
-windows-sys.workspace = true

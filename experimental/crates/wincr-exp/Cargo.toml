@@ -17,7 +17,6 @@ exp-socket-handoff = { path = "../exp-socket-handoff" }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-walkdir.workspace = true
 windows.workspace = true
 
 [[bin]]

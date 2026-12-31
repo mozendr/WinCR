@@ -2773,19 +2773,62 @@ pub unsafe extern "system" fn hook_nt_protect_virtual_memory(
     }
 }
 
+pub unsafe fn refresh_locked_arena_extents(
+    heap: &mut Vec<(u64, u64)>,
+    valloc: &mut Vec<(u64, u64)>,
+    gens: &mut Vec<(u64, u64)>,
+) {
+    let c = ctrl_ptr();
+    heap.clear();
+    valloc.clear();
+    gens.clear();
+
+    let hcnt = addr_of!((*c).heap_extent_count).read().min(MAX_EXTENTS);
+    let hslice = std::slice::from_raw_parts(addr_of!((*c).heap_extents).cast::<(u64, u64)>(), hcnt);
+    let hgens = std::slice::from_raw_parts(addr_of!((*c).heap_extent_gens).cast::<u64>(), hcnt);
+    if heap.capacity() >= hcnt {
+        heap.extend_from_slice(hslice);
+    }
+    if gens.capacity() >= hcnt * 2 {
+        for (&(b, _), &g) in hslice.iter().zip(hgens.iter()) {
+            if b != 0 && g != 0 {
+                gens.push((b, g));
+            }
+        }
+    }
+
+    let vcnt = addr_of!((*c).valloc_extent_count).read().min(MAX_EXTENTS);
+    let vslice =
+        std::slice::from_raw_parts(addr_of!((*c).valloc_extents).cast::<(u64, u64)>(), vcnt);
+    let vgens = std::slice::from_raw_parts(addr_of!((*c).valloc_extent_gens).cast::<u64>(), vcnt);
+    if valloc.capacity() >= vcnt {
+        valloc.extend_from_slice(vslice);
+    }
+    if gens.capacity() >= gens.len() + vcnt {
+        for (&(b, _), &g) in vslice.iter().zip(vgens.iter()) {
+            if b != 0 && g != 0 {
+                gens.push((b, g));
+            }
+        }
+    }
+}
+
 pub unsafe fn snapshot_arena_extents() -> (Vec<(u64, u64)>, Vec<(u64, u64)>, Vec<(u64, u64)>) {
     let c = ctrl_ptr();
     let already_locked = ARENAS_LOCKED_FOR_CKPT.load(Ordering::Acquire);
     let hlock = &*addr_of!((*c).lock);
     let vlock = &*addr_of!((*c).valloc_lock);
 
-    let mut gens = Vec::new();
+    let mut heap = Vec::with_capacity(MAX_EXTENTS);
+    let mut valloc = Vec::with_capacity(MAX_EXTENTS);
+    let mut gens = Vec::with_capacity(MAX_EXTENTS * 2);
+
     if !already_locked {
         lock_spin(hlock);
     }
     let hcnt = addr_of!((*c).heap_extent_count).read().min(MAX_EXTENTS);
-    let heap =
-        std::slice::from_raw_parts(addr_of!((*c).heap_extents).cast::<(u64, u64)>(), hcnt).to_vec();
+    let hslice = std::slice::from_raw_parts(addr_of!((*c).heap_extents).cast::<(u64, u64)>(), hcnt);
+    heap.extend_from_slice(hslice);
     let hgens = std::slice::from_raw_parts(addr_of!((*c).heap_extent_gens).cast::<u64>(), hcnt);
     for (&(b, _), &g) in heap.iter().zip(hgens.iter()) {
         if b != 0 && g != 0 {
@@ -2800,9 +2843,9 @@ pub unsafe fn snapshot_arena_extents() -> (Vec<(u64, u64)>, Vec<(u64, u64)>, Vec
         lock_spin(vlock);
     }
     let vcnt = addr_of!((*c).valloc_extent_count).read().min(MAX_EXTENTS);
-    let valloc =
-        std::slice::from_raw_parts(addr_of!((*c).valloc_extents).cast::<(u64, u64)>(), vcnt)
-            .to_vec();
+    let vslice =
+        std::slice::from_raw_parts(addr_of!((*c).valloc_extents).cast::<(u64, u64)>(), vcnt);
+    valloc.extend_from_slice(vslice);
     let vgens = std::slice::from_raw_parts(addr_of!((*c).valloc_extent_gens).cast::<u64>(), vcnt);
     for (&(b, _), &g) in valloc.iter().zip(vgens.iter()) {
         if b != 0 && g != 0 {

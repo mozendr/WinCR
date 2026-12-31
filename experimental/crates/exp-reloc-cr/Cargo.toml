@@ -9,7 +9,6 @@ blake3.workspace = true
 exp-common = { path = "../exp-common" }
 serde.workspace = true
 serde_json.workspace = true
-tempfile.workspace = true
 windows.workspace = true
 
 [[bin]]

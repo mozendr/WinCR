@@ -41,6 +41,27 @@ pub fn absolutize_path(path: &Path) -> Result<PathBuf> {
             other => normalized.push(other.as_os_str()),
         }
     }
+    let mut tail = Vec::new();
+    let mut cur = normalized.as_path();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        cur = parent;
+    }
+    if cur.exists() {
+        if let Ok(canon) = cur.canonicalize() {
+            let mut rebuilt = clean_win32_path(&canon);
+            for part in tail.into_iter().rev() {
+                rebuilt.push(part);
+            }
+            return Ok(rebuilt);
+        }
+    }
     Ok(clean_win32_path(&normalized))
 }
 
@@ -193,16 +214,19 @@ pub fn locate_runtime_dll() -> Result<PathBuf> {
         }
     }
     if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
-            let sibling = dir.join("ntcr_runtime.dll");
-            if sibling.exists() {
-                return absolutize_path(&sibling);
+        for dir in cur.ancestors().skip(1).take(6) {
+            if dir.file_name().and_then(|n| n.to_str()) == Some("deps") {
+                continue;
             }
-            if let Some(parent_dir) = dir.parent() {
-                let p2 = parent_dir.join("ntcr_runtime.dll");
-                if p2.exists() {
-                    return absolutize_path(&p2);
-                }
+            let cand = dir.join("ntcr_runtime.dll");
+            if cand.exists() {
+                return absolutize_path(&cand);
+            }
+        }
+        for dir in cur.ancestors().skip(1).take(6) {
+            let cand = dir.join("ntcr_runtime.dll");
+            if cand.exists() {
+                return absolutize_path(&cand);
             }
         }
     }
@@ -217,16 +241,19 @@ pub fn locate_probe_dll() -> Result<PathBuf> {
         }
     }
     if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
-            let sibling = dir.join("ntcr_probe.dll");
-            if sibling.exists() {
-                return absolutize_path(&sibling);
+        for dir in cur.ancestors().skip(1).take(6) {
+            if dir.file_name().and_then(|n| n.to_str()) == Some("deps") {
+                continue;
             }
-            if let Some(parent_dir) = dir.parent() {
-                let p2 = parent_dir.join("ntcr_probe.dll");
-                if p2.exists() {
-                    return absolutize_path(&p2);
-                }
+            let cand = dir.join("ntcr_probe.dll");
+            if cand.exists() {
+                return absolutize_path(&cand);
+            }
+        }
+        for dir in cur.ancestors().skip(1).take(6) {
+            let cand = dir.join("ntcr_probe.dll");
+            if cand.exists() {
+                return absolutize_path(&cand);
             }
         }
     }

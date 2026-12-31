@@ -180,13 +180,23 @@ impl KernelWaitCounter {
     }
 }
 
+#[inline]
+fn atomic_saturating_dec(counter: &AtomicU32) {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        let next = cur.saturating_sub(1);
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 impl Drop for KernelWaitCounter {
     #[inline]
     fn drop(&mut self) {
         record_tid_leave(self.slot.take(), &WAITING_TID_TABLE, &WAITING_DEPTH_TABLE);
-        let _ = WAITING_WORKERS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-            Some(v.saturating_sub(1))
-        });
+        atomic_saturating_dec(&WAITING_WORKERS);
         std::sync::atomic::fence(Ordering::SeqCst);
     }
 }
@@ -422,9 +432,7 @@ pub fn check_quiesce_barrier() {
             }
         }
         record_tid_leave(slot, &PARKED_TID_TABLE, &PARKED_DEPTH_TABLE);
-        let _ = PARKED_WORKERS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-            Some(v.saturating_sub(1))
-        });
+        atomic_saturating_dec(&PARKED_WORKERS);
         std::sync::atomic::fence(Ordering::SeqCst);
     }
 }

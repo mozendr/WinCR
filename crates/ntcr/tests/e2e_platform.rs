@@ -24,6 +24,14 @@ use windows::Win32::System::Threading::{
 
 fn target_profile_dir() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
+    for dir in exe.ancestors().skip(1).take(6) {
+        if dir.file_name().and_then(|n| n.to_str()) == Some("deps") {
+            continue;
+        }
+        if dir.join("ntcr_runtime.dll").exists() {
+            return dir.to_path_buf();
+        }
+    }
     exe.parent().unwrap().parent().unwrap().to_path_buf()
 }
 
@@ -803,11 +811,19 @@ fn recursive_12_generation_restore_mutate_alloc_free_and_recheckpoint() {
             unsafe {
                 let _ = GetExitCodeProcess(cur_hproc, &mut early_code);
             }
-            assert_eq!(
-                early_code,
-                259,
-                "recursive stepper exited prematurely before gen {gen_idx} with code 0x{early_code:08x}"
-            );
+            if early_code != 259 {
+                let prev_log = if gen_idx > 0 {
+                    fs::read_to_string(tmp.path().join(format!("rec_{:02}.log", gen_idx - 1)))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                assert_eq!(
+                    early_code,
+                    259,
+                    "recursive stepper exited prematurely before gen {gen_idx} with code 0x{early_code:08x}; log={prev_log}"
+                );
+            }
             assert!(
                 t0.elapsed() < Duration::from_secs(15),
                 "timed out waiting for {}",

@@ -353,7 +353,41 @@ fn signal_named_event(name: &str) {
     }
 }
 
-pub fn run_guarded_session(cfg: GuardRunConfig) -> Result<GuardSessionReceipt> {
+fn normalize_policy_paths(policy: &mut GuardPolicy, base_dir: Option<&Path>) {
+    for rule in &mut policy.file_rules {
+        let trimmed = rule.path_prefix.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = Path::new(trimmed);
+        let candidate = if p.is_absolute() {
+            p.to_path_buf()
+        } else if let Some(base) = base_dir {
+            base.join(p)
+        } else {
+            p.to_path_buf()
+        };
+        if let Ok(abs) = absolutize_path(&candidate) {
+            rule.path_prefix = abs.display().to_string();
+        }
+    }
+    if let Some(ref mut cw) = policy.cow_workspace {
+        if !cw.as_os_str().is_empty() {
+            let candidate = if cw.is_absolute() {
+                cw.clone()
+            } else if let Some(base) = base_dir {
+                base.join(&cw)
+            } else {
+                cw.clone()
+            };
+            if let Ok(abs) = absolutize_path(&candidate) {
+                *cw = abs;
+            }
+        }
+    }
+}
+
+pub fn run_guarded_session(mut cfg: GuardRunConfig) -> Result<GuardSessionReceipt> {
     let t0 = Instant::now();
     let seq = SESSION_NONCE.fetch_add(1, Ordering::Relaxed);
     let session_id = format!(
@@ -382,6 +416,10 @@ pub fn run_guarded_session(cfg: GuardRunConfig) -> Result<GuardSessionReceipt> {
         }
         None => abs_workspace.clone(),
     };
+    normalize_policy_paths(
+        &mut cfg.policy,
+        abs_working_dir.as_deref().or(abs_workspace.as_deref()),
+    );
 
     let session_dir = abs_sessions_root.join(&session_id);
     let ckpts_dir = session_dir.join("checkpoints");
@@ -488,7 +526,7 @@ pub fn run_guarded_session(cfg: GuardRunConfig) -> Result<GuardSessionReceipt> {
     )
 }
 
-pub fn run_from_existing_checkpoint(cfg: GuardResumeConfig) -> Result<GuardSessionReceipt> {
+pub fn run_from_existing_checkpoint(mut cfg: GuardResumeConfig) -> Result<GuardSessionReceipt> {
     let t0 = Instant::now();
     let seq = SESSION_NONCE.fetch_add(1, Ordering::Relaxed);
     let session_id = format!(
@@ -514,6 +552,7 @@ pub fn run_from_existing_checkpoint(cfg: GuardResumeConfig) -> Result<GuardSessi
         Some(orig) => Some(absolutize_path(orig)?),
         None => None,
     };
+    normalize_policy_paths(&mut cfg.policy, abs_workspace.as_deref());
 
     let session_dir = abs_sessions_root.join(&session_id);
     let ckpts_dir = session_dir.join("checkpoints");

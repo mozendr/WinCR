@@ -26,7 +26,6 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3.27"
 thiserror = "2.0"
-walkdir = "2.5"
 ntcr-format = { path = "../crates/ntcr-format" }
 ntcr-sys = { path = "../crates/ntcr-sys" }
 ntcr-ipc = { path = "../crates/ntcr-ipc" }

@@ -15,7 +15,5 @@ minhook.workspace = true
 ntcr-format = { path = "../ntcr-format" }
 ntcr-ipc = { path = "../ntcr-ipc" }
 ntcr-sys = { path = "../ntcr-sys" }
-serde.workspace = true
 serde_json.workspace = true
 windows.workspace = true
-windows-sys.workspace = true

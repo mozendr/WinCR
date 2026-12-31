@@ -915,15 +915,11 @@ pub struct GuiResurrectionAndForkMetrics {
 
 fn find_gui_worker_exe() -> Result<PathBuf> {
     let cur = std::env::current_exe()?;
-    let dir = cur.parent().context("missing exe dir")?;
-    let direct = dir.join("exp-gui-worker.exe");
-    if direct.exists() {
-        return Ok(direct);
-    }
-    if let Some(parent) = dir.parent() {
-        let up = parent.join("exp-gui-worker.exe");
-        if up.exists() {
-            return Ok(up);
+    let _ = cur.parent().context("missing exe dir")?;
+    for dir in cur.ancestors().skip(1).take(6) {
+        let cand = dir.join("exp-gui-worker.exe");
+        if cand.exists() {
+            return Ok(cand);
         }
     }
     bail!("could not locate exp-gui-worker.exe next to {}", cur.display())

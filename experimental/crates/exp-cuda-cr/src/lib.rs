@@ -973,16 +973,10 @@ pub fn cpu_reference_step(weights: &[u32], state: &mut [u32], branch_bias: u32) 
 
 pub fn locate_exp_binary(bin_name: &str) -> Result<PathBuf> {
     let self_exe = std::env::current_exe()?;
-    let mut candidates = Vec::new();
-    if let Some(dir) = self_exe.parent() {
-        candidates.push(dir.join(format!("{bin_name}.exe")));
-        if let Some(parent) = dir.parent() {
-            candidates.push(parent.join(format!("{bin_name}.exe")));
-        }
-    }
-    for c in candidates {
-        if c.exists() {
-            return Ok(c);
+    for dir in self_exe.ancestors().skip(1).take(6) {
+        let cand = dir.join(format!("{bin_name}.exe"));
+        if cand.exists() {
+            return Ok(cand);
         }
     }
     bail!("unable to locate experimental binary {bin_name}.exe near {}", self_exe.display())

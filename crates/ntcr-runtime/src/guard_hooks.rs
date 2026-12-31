@@ -26,6 +26,26 @@ use windows::Win32::System::Threading::{GetCurrentThreadId, Sleep};
 const STATUS_OBJECT_NAME_NOT_FOUND_CODE: i32 = -1073741772;
 const STATUS_OBJECT_NAME_COLLISION_CODE: i32 = -1073741771;
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLongPathNameW(
+        lpszShortPath: *const u16,
+        lpszLongPath: *mut u16,
+        cchBuffer: u32,
+    ) -> u32;
+}
+
+fn try_get_long_path(p: &Path) -> Option<PathBuf> {
+    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut buf = [0u16; 1024];
+    let len = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if len > 0 && (len as usize) < buf.len() {
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+    } else {
+        None
+    }
+}
+
 pub type NtCreateFileFn = unsafe extern "system" fn(
     *mut *mut c_void,
     u32,
@@ -183,10 +203,12 @@ fn load_cfg_from_env_strict() -> Result<(GuardRuntimeConfig, bool), &'static str
     let replay_orig_workspace = std::env::var(ENV_REPLAY_ORIG_WORKSPACE)
         .ok()
         .map(|s| normalize_win32_path(&s));
-    let overlay_root = std::env::var(ENV_OVERLAY_ROOT).ok().map(PathBuf::from);
+    let overlay_root = std::env::var(ENV_OVERLAY_ROOT)
+        .ok()
+        .map(|s| PathBuf::from(normalize_win32_path(&s)));
     let inbox_path = std::env::var(ENV_INBOX_PATH).ok().map(PathBuf::from);
 
-    let (policy, policy_hash) = if let Some(ref pf) = policy_file {
+    let (mut policy, policy_hash) = if let Some(ref pf) = policy_file {
         let bytes = fs::read(pf).map_err(|_| "unable to read NTCR_POLICY_FILE")?;
         let digest = hex_digest(blake3::hash(&bytes).as_bytes());
         if let Some(ref exp) = expected_hash {
@@ -212,6 +234,16 @@ fn load_cfg_from_env_strict() -> Result<(GuardRuntimeConfig, bool), &'static str
             String::new(),
         )
     };
+    for rule in &mut policy.file_rules {
+        if !rule.path_prefix.trim().is_empty() {
+            rule.path_prefix = normalize_win32_path(&rule.path_prefix);
+        }
+    }
+    if let Some(ref mut cw) = policy.cow_workspace {
+        if !cw.as_os_str().is_empty() {
+            *cw = PathBuf::from(normalize_win32_path(&cw.to_string_lossy()));
+        }
+    }
 
     let has_any = policy_file.is_some()
         || guard_pipe.is_some()
@@ -301,7 +333,34 @@ pub fn normalize_win32_path(raw: &str) -> String {
             Component::Normal(part) => normalized.push(part),
         }
     }
-    normalized.to_string_lossy().to_string()
+    let out = normalized.to_string_lossy().to_string();
+    if !out.contains('~') {
+        return out;
+    }
+    let _reent = ReentrancyGuard::force_enter();
+    let _err_guard = unsafe { LastErrorPreserve::capture() };
+    let mut tail = Vec::new();
+    let mut cur = normalized.as_path();
+    loop {
+        if let Some(mut long_base) = try_get_long_path(cur) {
+            for part in tail.into_iter().rev() {
+                long_base.push(part);
+            }
+            return long_base.to_string_lossy().to_string();
+        }
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        cur = parent;
+        if !cur.to_string_lossy().contains('~') {
+            break;
+        }
+    }
+    out
 }
 
 fn path_matches_prefix(candidate: &str, prefix: &str) -> bool {

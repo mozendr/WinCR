@@ -154,16 +154,10 @@ fn locate_workload_exe(bin_name: &str) -> Result<PathBuf> {
         format!("{bin_name}.exe")
     };
     if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
-            let direct = dir.join(&fname);
-            if direct.exists() {
-                return absolutize_path(&direct);
-            }
-            if let Some(parent) = dir.parent() {
-                let up = parent.join(&fname);
-                if up.exists() {
-                    return absolutize_path(&up);
-                }
+        for dir in cur.ancestors().skip(1).take(6) {
+            let cand = dir.join(&fname);
+            if cand.exists() {
+                return absolutize_path(&cand);
             }
         }
     }

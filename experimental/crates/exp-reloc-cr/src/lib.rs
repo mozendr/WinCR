@@ -395,16 +395,15 @@ pub fn wide_null(s: &Path) -> Vec<u16> {
 
 pub fn find_substrate_dll() -> Result<PathBuf> {
     let cur = std::env::current_exe()?;
-    let dir = cur.parent().context("missing exe dir")?;
-    for cand in [
-        dir.join("exp_substrate_sim.dll"),
-        dir.parent()
-            .map(|p| p.join("exp_substrate_sim.dll"))
-            .unwrap_or_default(),
-        dir.join("deps").join("exp_substrate_sim.dll"),
-    ] {
-        if cand.exists() {
-            return Ok(cand);
+    let _ = cur.parent().context("missing exe dir")?;
+    for dir in cur.ancestors().skip(1).take(6) {
+        for cand in [
+            dir.join("exp_substrate_sim.dll"),
+            dir.join("deps").join("exp_substrate_sim.dll"),
+        ] {
+            if cand.exists() {
+                return Ok(cand);
+            }
         }
     }
     bail!(
@@ -415,13 +414,9 @@ pub fn find_substrate_dll() -> Result<PathBuf> {
 
 pub fn find_reloc_worker_exe() -> Result<PathBuf> {
     let cur = std::env::current_exe()?;
-    let dir = cur.parent().context("missing exe dir")?;
-    for cand in [
-        dir.join("exp-reloc-worker.exe"),
-        dir.parent()
-            .map(|p| p.join("exp-reloc-worker.exe"))
-            .unwrap_or_default(),
-    ] {
+    let _ = cur.parent().context("missing exe dir")?;
+    for dir in cur.ancestors().skip(1).take(6) {
+        let cand = dir.join("exp-reloc-worker.exe");
         if cand.exists() {
             return Ok(cand);
         }

@@ -34,11 +34,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{FILETIME, FreeLibrary, GENERIC_READ, GENERIC_WRITE, HANDLE};
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_IO_PENDING, FILETIME, FreeLibrary, GENERIC_READ, GENERIC_WRITE,
+    GetLastError, HANDLE, WAIT_OBJECT_0,
 };
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Diagnostics::Debug::{
     GetThreadContext, ReadProcessMemory, WriteProcessMemory,
 };
@@ -167,6 +171,125 @@ fn query_control_pipe(pid: u32, req: &ControlRequest) -> Option<ControlResponse>
     query_control_pipe_checked(pid, req).ok().flatten()
 }
 
+const CONTROL_PIPE_IO_TIMEOUT_MS: u32 = 15_000;
+
+#[repr(C)]
+struct ControlOverlappedIo {
+    ov: OVERLAPPED,
+    buf: Vec<u8>,
+}
+
+unsafe fn ctl_pipe_write_all_timed(pipe: HANDLE, src: &[u8], timeout_ms: u32) -> Result<()> {
+    let deadline = Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+    let mut off = 0usize;
+    while off < src.len() {
+        let now = Instant::now();
+        if now >= deadline {
+            bail!("timed out writing control RPC frame");
+        }
+        let rem_ms = (deadline - now).as_millis().min(u32::MAX as u128).max(1) as u32;
+        let chunk_len = (src.len() - off).min(64 * 1024);
+        let ev = CreateEventW(None, true, false, None)
+            .context("CreateEventW failed for control pipe WriteFile")?;
+        let mut io_box = Box::new(ControlOverlappedIo {
+            ov: OVERLAPPED {
+                hEvent: ev,
+                ..Default::default()
+            },
+            buf: src[off..off + chunk_len].to_vec(),
+        });
+        let mut written_now = 0u32;
+        let wres = WriteFile(
+            pipe,
+            Some(&io_box.buf[..]),
+            Some(&mut written_now),
+            Some(&mut io_box.ov as *mut OVERLAPPED),
+        );
+        if wres.is_err() && GetLastError() != ERROR_IO_PENDING {
+            let err = GetLastError().0;
+            let _ = CloseHandle(ev);
+            bail!("WriteFile on control pipe failed with Win32 error {err}");
+        }
+        let wrc = WaitForSingleObject(ev, rem_ms);
+        if wrc != WAIT_OBJECT_0 {
+            let _ = CancelIoEx(pipe, Some(&io_box.ov as *const OVERLAPPED));
+            if WaitForSingleObject(ev, 500) == WAIT_OBJECT_0 {
+                let mut dummy = 0u32;
+                let _ = GetOverlappedResult(pipe, &io_box.ov, &mut dummy, false);
+                let _ = CloseHandle(ev);
+            } else {
+                std::mem::forget(io_box);
+            }
+            bail!("timed out waiting for control pipe WriteFile");
+        }
+        let mut transferred = 0u32;
+        let gor = GetOverlappedResult(pipe, &io_box.ov, &mut transferred, false);
+        let _ = CloseHandle(ev);
+        gor.context("GetOverlappedResult(WriteFile) failed on control pipe")?;
+        if transferred == 0 {
+            bail!("zero-byte WriteFile on control pipe");
+        }
+        off += transferred as usize;
+    }
+    Ok(())
+}
+
+unsafe fn ctl_pipe_read_exact_timed(pipe: HANDLE, dst: &mut [u8], timeout_ms: u32) -> Result<()> {
+    let deadline = Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+    let mut off = 0usize;
+    while off < dst.len() {
+        let now = Instant::now();
+        if now >= deadline {
+            bail!("timed out reading control RPC response");
+        }
+        let rem_ms = (deadline - now).as_millis().min(u32::MAX as u128).max(1) as u32;
+        let chunk_len = (dst.len() - off).min(64 * 1024);
+        let ev = CreateEventW(None, true, false, None)
+            .context("CreateEventW failed for control pipe ReadFile")?;
+        let mut io_box = Box::new(ControlOverlappedIo {
+            ov: OVERLAPPED {
+                hEvent: ev,
+                ..Default::default()
+            },
+            buf: vec![0u8; chunk_len],
+        });
+        let mut got_now = 0u32;
+        let rres = ReadFile(
+            pipe,
+            Some(&mut io_box.buf[..]),
+            Some(&mut got_now),
+            Some(&mut io_box.ov as *mut OVERLAPPED),
+        );
+        if rres.is_err() && GetLastError() != ERROR_IO_PENDING {
+            let err = GetLastError().0;
+            let _ = CloseHandle(ev);
+            bail!("ReadFile on control pipe failed with Win32 error {err}");
+        }
+        let wrc = WaitForSingleObject(ev, rem_ms);
+        if wrc != WAIT_OBJECT_0 {
+            let _ = CancelIoEx(pipe, Some(&io_box.ov as *const OVERLAPPED));
+            if WaitForSingleObject(ev, 500) == WAIT_OBJECT_0 {
+                let mut dummy = 0u32;
+                let _ = GetOverlappedResult(pipe, &io_box.ov, &mut dummy, false);
+                let _ = CloseHandle(ev);
+            } else {
+                std::mem::forget(io_box);
+            }
+            bail!("timed out waiting for control pipe ReadFile");
+        }
+        let mut transferred = 0u32;
+        let gor = GetOverlappedResult(pipe, &io_box.ov, &mut transferred, false);
+        let _ = CloseHandle(ev);
+        gor.context("GetOverlappedResult(ReadFile) failed on control pipe")?;
+        if transferred == 0 || (transferred as usize) > chunk_len {
+            bail!("EOF or invalid byte count on control pipe ReadFile");
+        }
+        dst[off..off + transferred as usize].copy_from_slice(&io_box.buf[..transferred as usize]);
+        off += transferred as usize;
+    }
+    Ok(())
+}
+
 fn query_control_pipe_checked(pid: u32, req: &ControlRequest) -> Result<Option<ControlResponse>> {
     let pipe_name = format!(r"\\.\pipe\ntcr_ctl_{pid}");
     let wide: Vec<u16> = std::ffi::OsStr::new(&pipe_name)
@@ -185,7 +308,7 @@ fn query_control_pipe_checked(pid: u32, req: &ControlRequest) -> Result<Option<C
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 None,
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
                 None,
             )
         } {
@@ -214,31 +337,24 @@ fn query_control_pipe_checked(pid: u32, req: &ControlRequest) -> Result<Option<C
     };
     let _auto = AutoHandle(h);
 
-    let mut written = 0u32;
-    if unsafe { WriteFile(h, Some(&frame), Some(&mut written), None) }.is_err()
-        || written as usize != frame.len()
-    {
-        bail!("failed writing control RPC frame to pid {pid}");
+    unsafe {
+        ctl_pipe_write_all_timed(h, &frame, CONTROL_PIPE_IO_TIMEOUT_MS)
+            .with_context(|| format!("failed writing control RPC frame to pid {pid}"))?;
     }
 
     let mut len_buf = [0u8; 4];
-    let mut got = 0u32;
-    if unsafe { ReadFile(h, Some(&mut len_buf), Some(&mut got), None) }.is_err() || got != 4 {
-        bail!("failed reading control RPC header from pid {pid}");
+    unsafe {
+        ctl_pipe_read_exact_timed(h, &mut len_buf, CONTROL_PIPE_IO_TIMEOUT_MS)
+            .with_context(|| format!("failed reading control RPC header from pid {pid}"))?;
     }
     let resp_len = u32::from_le_bytes(len_buf) as usize;
     if resp_len == 0 || resp_len > 256 * 1024 * 1024 {
         bail!("invalid control RPC response length {resp_len} from pid {pid}");
     }
     let mut payload = vec![0u8; resp_len];
-    let mut off = 0usize;
-    while off < resp_len {
-        let mut r = 0u32;
-        if unsafe { ReadFile(h, Some(&mut payload[off..]), Some(&mut r), None) }.is_err() || r == 0
-        {
-            bail!("truncated control RPC response payload from pid {pid}");
-        }
-        off += r as usize;
+    unsafe {
+        ctl_pipe_read_exact_timed(h, &mut payload, CONTROL_PIPE_IO_TIMEOUT_MS)
+            .with_context(|| format!("truncated control RPC response payload from pid {pid}"))?;
     }
     let decoded: ControlResponse = decode_frame(&payload)
         .with_context(|| format!("decoding control RPC response from pid {pid}"))?;

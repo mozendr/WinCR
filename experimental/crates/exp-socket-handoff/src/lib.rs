@@ -647,16 +647,10 @@ pub fn advance_rolling_hash(prev: &[u8; 32], seq: u32, payload: &[u8; 32]) -> [u
 
 fn locate_handoff_binary(bin_name: &str) -> Result<PathBuf> {
     let self_exe = std::env::current_exe()?;
-    if let Some(dir) = self_exe.parent() {
-        let p1 = dir.join(format!("{bin_name}.exe"));
-        if p1.exists() {
-            return Ok(p1);
-        }
-        if let Some(parent) = dir.parent() {
-            let p2 = parent.join(format!("{bin_name}.exe"));
-            if p2.exists() {
-                return Ok(p2);
-            }
+    for dir in self_exe.ancestors().skip(1).take(6) {
+        let cand = dir.join(format!("{bin_name}.exe"));
+        if cand.exists() {
+            return Ok(cand);
         }
     }
     bail!("missing binary {bin_name}.exe")
